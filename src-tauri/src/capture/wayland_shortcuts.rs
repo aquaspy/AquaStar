@@ -109,7 +109,9 @@ pub fn sync(app: &tauri::AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let result = async {
-            crate::portal_identity::register().await?;
+            if let Err(error) = crate::portal_identity::register().await {
+                eprintln!("aquastar-neo: {error}");
+            }
             let portal = GlobalShortcuts::new().await.map_err(|e| e.to_string())?;
             let session = portal.create_session().await.map_err(|e| e.to_string())?;
             let result = async {

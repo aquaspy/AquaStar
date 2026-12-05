@@ -238,6 +238,10 @@ pub async fn capture_choose_folder(
     if !matches!(kind.as_str(), "screenshots" | "videos") {
         return Err("Unknown capture folder.".into());
     }
+    #[cfg(target_os = "linux")]
+    if let Err(error) = crate::portal_identity::register().await {
+        eprintln!("aquastar-neo: {error}");
+    }
     let parent = window.clone();
     let folder = rfd::AsyncFileDialog::new()
         .set_parent(&parent)
