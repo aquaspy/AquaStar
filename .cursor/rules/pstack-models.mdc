@@ -4,15 +4,15 @@ alwaysApply: true
 ---
 # pstack model configuration. One line per role. Delete a line to fall back to the skill default.
 # `inherit-parent` or `auto` as a value: the role runs on the parent chat model (omit Task `model` and spawn `generalPurpose`). Alias entries in a panel list still count toward its fan-out.
-# User choices (aquasp, 2026-11-20): Grok 4.7 high everywhere, panels pair Grok 4.7 high + Grok 4.6 high, Grok 4.7 xhigh only for the hardest tasks, never fast mode.
+# User choices (aquasp, 2026-12-05): pstack's recommended default models (Opus 5.5, Fable 5.2, Gemini 4 Neon), but never fast mode on any model.
 # defaults: 3
-# budget: medium (high)
-feature, refactoring: grok-4.7-high
-bug-fix: grok-4.7-high
-perf-issue: grok-4.7-high
-hillclimb: grok-4.7-high
-judgment and prose: grok-4.7-high
-arena runners: grok-4.7-high, cursor-grok-4.6-high
-arena cross-judge pool: grok-4.7-high, cursor-grok-4.6-high
-swarm workers: grok-4.7-high
-interrogate reviewers: grok-4.7-high, cursor-grok-4.6-high
+# budget: large (xhigh)
+feature, refactoring: claude-opus-5-5-xhigh
+bug-fix: claude-opus-5-5-xhigh
+perf-issue: claude-opus-5-5-xhigh
+hillclimb: claude-opus-5-5-xhigh
+judgment and prose: claude-opus-5-5-xhigh
+arena runners: claude-fable-5-2-high, claude-opus-5-5-high, gemini-4-neon-xhigh
+arena cross-judge pool: claude-opus-5-5-high, gemini-4-neon-xhigh
+swarm workers: claude-opus-5-5-high
+interrogate reviewers: claude-fable-5-2-high, claude-opus-5-5-high, gemini-4-neon-xhigh
