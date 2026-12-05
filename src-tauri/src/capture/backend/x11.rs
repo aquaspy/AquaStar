@@ -5,8 +5,25 @@ use x11rb::{
         xproto::{ConnectionExt as _, ImageFormat},
     },
 };
-pub fn grab(window: u32) -> Result<xcap::image::RgbaImage, String> {
-    let (connection, _) = x11rb::connect(None).map_err(|e| e.to_string())?;
+pub struct Display {
+    connection: x11rb::rust_connection::RustConnection,
+}
+
+impl Display {
+    pub fn open() -> Result<Self, String> {
+        let (connection, _) = x11rb::connect(None).map_err(|e| e.to_string())?;
+        Ok(Self { connection })
+    }
+
+    pub fn grab(&self, window: u32) -> Result<xcap::image::RgbaImage, String> {
+        grab_with(&self.connection, window)
+    }
+}
+
+fn grab_with(
+    connection: &x11rb::rust_connection::RustConnection,
+    window: u32,
+) -> Result<xcap::image::RgbaImage, String> {
     let geometry = connection
         .get_geometry(window)
         .map_err(|e| e.to_string())?

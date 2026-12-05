@@ -32,8 +32,20 @@ pub(super) struct RawCapture {
 pub fn fps() -> u32 {
     30
 }
+pub fn session_is_wayland(session_type: Option<&str>, wayland_display: Option<&str>) -> bool {
+    if wayland_display.is_some_and(|value| !value.is_empty()) {
+        return true;
+    }
+    session_type.is_some_and(|value| value.eq_ignore_ascii_case("wayland"))
+}
+
 pub fn is_wayland() -> bool {
-    cfg!(target_os = "linux") && std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland")
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let session = std::env::var("XDG_SESSION_TYPE").ok();
+    let display = std::env::var("WAYLAND_DISPLAY").ok();
+    session_is_wayland(session.as_deref(), display.as_deref())
 }
 
 #[derive(Clone, Serialize)]
@@ -322,6 +334,15 @@ pub struct Source {
     target: Target,
     native: Option<Frames>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(target_os = "linux")]
+    x11: Option<X11Session>,
+}
+#[cfg(target_os = "linux")]
+struct X11Session {
+    connection: x11::Display,
+    window: Option<xcap::Window>,
+    minimized: bool,
+    checked: Option<std::time::Instant>,
 }
 impl Source {
     pub fn new(
@@ -343,6 +364,7 @@ impl Source {
                 target: target.clone(),
                 native: Some(wayland::start(target.pid, _authorization)?),
                 cancel,
+                x11: None,
             });
         }
         #[cfg(target_os = "macos")]
@@ -358,6 +380,13 @@ impl Source {
             target: target.clone(),
             native: None,
             cancel,
+            #[cfg(target_os = "linux")]
+            x11: x11::Display::open().ok().map(|connection| X11Session {
+                connection,
+                window: window(target).ok(),
+                minimized: false,
+                checked: None,
+            }),
         })
     }
     pub fn frame(&mut self) -> Result<SharedFrame, String> {
@@ -371,20 +400,66 @@ impl Source {
         if let Some(native) = self.native.as_ref() {
             return native.frame(self.cancel.as_deref());
         }
+        #[cfg(target_os = "linux")]
+        if let Some(session) = self.x11.as_ref() {
+            if let Ok(frame) = session.connection.grab(self.target.id) {
+                return Ok(SharedFrame::new(frame));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if self.x11.is_some() {
+            let owned_window = self.cached_window()?;
+            return owned_window
+                .capture_image()
+                .map(SharedFrame::new)
+                .map_err(|e| format!("Cannot capture game window: {e}"));
+        }
         #[cfg(not(target_os = "macos"))]
         {
             let owned_window = window(&self.target)?;
-            #[cfg(target_os = "linux")]
-            if let Ok(frame) = x11::grab(self.target.id) {
-                return Ok(SharedFrame::new(frame));
-            }
-            owned_window
+            return owned_window
                 .capture_image()
                 .map(SharedFrame::new)
-                .map_err(|e| format!("Cannot capture game window: {e}"))
+                .map_err(|e| format!("Cannot capture game window: {e}"));
         }
         #[cfg(target_os = "macos")]
         self.native.as_ref().unwrap().frame(self.cancel.as_deref())
+    }
+    pub fn minimized(&mut self) -> Result<bool, String> {
+        #[cfg(target_os = "linux")]
+        if let Some(session) = self.x11.as_mut() {
+            let now = std::time::Instant::now();
+            if session
+                .checked
+                .is_none_or(|checked| now.saturating_duration_since(checked) >= std::time::Duration::from_secs(1))
+            {
+                if session.window.is_none() {
+                    session.window = window(&self.target).ok();
+                }
+                session.minimized = session
+                    .window
+                    .as_ref()
+                    .and_then(|window| window.is_minimized().ok())
+                    .unwrap_or(false);
+                session.checked = Some(now);
+            }
+            return Ok(session.minimized);
+        }
+        minimized(&self.target)
+    }
+    #[cfg(target_os = "linux")]
+    fn cached_window(&mut self) -> Result<&xcap::Window, String> {
+        let session = self
+            .x11
+            .as_mut()
+            .ok_or_else(|| "The game window has closed.".to_string())?;
+        if session.window.is_none() {
+            session.window = Some(window(&self.target)?);
+        }
+        session
+            .window
+            .as_ref()
+            .ok_or_else(|| "The game window has closed.".into())
     }
 }
 pub struct Frames {
@@ -704,6 +779,17 @@ fn native_capture_error(fallback: String, helper_error: &Arc<Mutex<String>>) -> 
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_wayland_display_wins_over_the_session_type() {
+        assert!(super::session_is_wayland(Some("x11"), Some("wayland-0")));
+        assert!(super::session_is_wayland(None, Some("wayland-0")));
+        assert!(!super::session_is_wayland(Some("x11"), Some("")));
+        assert!(!super::session_is_wayland(Some("x11"), None));
+        assert!(super::session_is_wayland(Some("wayland"), None));
+        assert!(super::session_is_wayland(Some("Wayland"), None));
+        assert!(!super::session_is_wayland(None, None));
+    }
+
     use super::*;
     #[test]
     fn a_held_frame_is_shared_until_the_next_publish() {

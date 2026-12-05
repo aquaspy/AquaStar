@@ -489,7 +489,7 @@ fn record(app: &tauri::AppHandle, state: &CaptureState, prepared: Prepared) -> R
             let now = started.elapsed();
             let due = (now.as_secs_f64() * fps as f64).floor() as u64;
             if frames <= due {
-                if backend::minimized(&target)? {
+                if source.minimized()? {
                     return Err(
                         "The game was minimized. The completed portion has been saved.".into(),
                     );
