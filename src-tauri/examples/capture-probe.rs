@@ -1,10 +1,10 @@
-#[cfg(target_os = "linux")]
-#[path = "../src/portal_identity.rs"]
-mod portal_identity;
 #[path = "../src/capture/backend.rs"]
 mod backend;
 #[path = "../src/capture/encoder.rs"]
 mod encoder;
+#[cfg(target_os = "linux")]
+#[path = "../src/portal_identity.rs"]
+mod portal_identity;
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -117,8 +117,12 @@ fn main() -> Result<(), String> {
     first
         .save(directory.join("screenshot.png"))
         .map_err(|e| e.to_string())?;
-    let dimensions = encoder::dimensions(first.width(), first.height())?;
-    let mut video = encoder::Video::new(&binary, &directory.join("video.mp4"), dimensions, 30)?;
+    let mut video = encoder::Video::new(
+        &binary,
+        &directory.join("video.mp4"),
+        (first.width(), first.height()),
+        30,
+    )?;
     let started = Instant::now();
     let seconds = std::env::var("AQUASTAR_PROBE_SECONDS")
         .ok()
@@ -132,7 +136,7 @@ fn main() -> Result<(), String> {
         if index <= due {
             let frame = source.frame()?;
             while index <= due {
-                video.write(&frame)?;
+                video.write(&*frame)?;
                 index += 1;
             }
         } else {

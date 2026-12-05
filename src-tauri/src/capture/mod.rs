@@ -1,11 +1,12 @@
 mod backend;
 pub(crate) use backend::is_wayland;
-#[cfg(target_os = "linux")]
-pub(crate) mod wayland_shortcuts;
 mod encoder;
 mod feedback;
 #[cfg(target_os = "linux")]
 mod shortcuts;
+pub(crate) mod portal_ids;
+#[cfg(target_os = "linux")]
+pub(crate) mod wayland_shortcuts;
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -72,6 +73,9 @@ impl CaptureState {
     pub fn active(&self) -> bool {
         self.0.busy.load(Ordering::SeqCst)
     }
+    pub fn recording(&self) -> bool {
+        self.status().phase == "recording"
+    }
     pub fn shutdown(&self) {
         self.0.stop.store(true, Ordering::SeqCst);
         let start = Instant::now();
@@ -127,6 +131,9 @@ impl CaptureState {
                 "AquaStar NEO capture failed: {}",
                 status.error.as_deref().unwrap_or("Unknown capture error")
             );
+        }
+        if phase != previous {
+            crate::refresh_tray(app);
         }
         if phase != previous || phase == "failed" {
             match phase {
@@ -230,6 +237,10 @@ pub async fn capture_choose_folder(
     host(&window)?;
     if !matches!(kind.as_str(), "screenshots" | "videos") {
         return Err("Unknown capture folder.".into());
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(error) = crate::portal_identity::register().await {
+        eprintln!("aquastar-neo: {error}");
     }
     let parent = window.clone();
     let folder = rfd::AsyncFileDialog::new()
@@ -403,15 +414,7 @@ pub async fn start(app: tauri::AppHandle, id: Option<String>) -> Result<(), Stri
         }
     };
     std::thread::spawn(move || {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            record(&app, &state, prepared)
-        }))
-        .unwrap_or_else(|_| {
-            Err(
-                "The native capture service stopped unexpectedly. Temporary files were kept."
-                    .into(),
-            )
-        });
+        let result = record(&app, &state, prepared);
         if let Err(error) = result {
             state.update(&app, "failed", 0, None, Some(error));
         }
@@ -421,7 +424,7 @@ pub async fn start(app: tauri::AppHandle, id: Option<String>) -> Result<(), Stri
 }
 struct Prepared {
     target: backend::Target,
-    first: xcap::image::RgbaImage,
+    first: backend::SharedFrame,
     source: backend::Source,
     binary: PathBuf,
     path: PathBuf,
@@ -457,11 +460,11 @@ fn record(app: &tauri::AppHandle, state: &CaptureState, prepared: Prepared) -> R
         path,
     } = prepared;
     let temporary = path.with_extension("recording.mp4");
-    let size = encoder::dimensions(first.width(), first.height())?;
     let fps = backend::fps();
-    let mut encoder = encoder::Video::new(&binary, &temporary, size, fps)?;
+    let mut encoder =
+        encoder::Video::new(&binary, &temporary, (first.width(), first.height()), fps)?;
     let started = Instant::now();
-    encoder.write(&first)?;
+    encoder.write(&*first)?;
     let border = feedback::RecordingBorder::new(&target);
     let mut frames = 1u64;
     let mut seconds = u64::MAX;
@@ -478,7 +481,7 @@ fn record(app: &tauri::AppHandle, state: &CaptureState, prepared: Prepared) -> R
             let now = started.elapsed();
             let due = (now.as_secs_f64() * fps as f64).floor() as u64;
             if frames <= due {
-                if backend::minimized(&target)? {
+                if source.minimized()? {
                     return Err(
                         "The game was minimized. The completed portion has been saved.".into(),
                     );
@@ -489,7 +492,7 @@ fn record(app: &tauri::AppHandle, state: &CaptureState, prepared: Prepared) -> R
                     Err(error) => return Err(error),
                 };
                 let count = due - frames + 1;
-                encoder.write_repeated(&frame, count)?;
+                encoder.write_repeated(&*frame, count)?;
                 frames += count;
             }
             if seconds != now.as_secs() {

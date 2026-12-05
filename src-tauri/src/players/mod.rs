@@ -471,10 +471,7 @@ impl Players {
         let pin = catalog::Catalog::pinned()
             .select(engine, os, arch)
             .ok_or_else(|| format!("{engine:?} is not available on this platform"))?;
-        let located = match locate(pin, roots) {
-            Some(source) => source.path().to_path_buf(),
-            None => catalog::publish(&pin, roots.app_data())?,
-        };
+        let located = resolve_exe(pin, roots)?;
         self.launch_at_with_mode(
             &located,
             engine,
@@ -976,10 +973,7 @@ pub(crate) fn start_ruffle(
     let pin = catalog::Catalog::pinned()
         .select(Engine::Ruffle, os, arch)
         .ok_or("Ruffle is not available on this platform")?;
-    let exe = match locate(pin, roots) {
-        Some(source) => source.path().to_path_buf(),
-        None => catalog::publish(&pin, roots.app_data())?,
-    };
+    let exe = resolve_exe(pin, roots)?;
     let args = build(pin.cli == catalog::Cli::Artix);
     spawn_player(&exe, Engine::Ruffle, &args, false)
 }
@@ -1115,6 +1109,16 @@ fn still_running(child: &mut Child) -> bool {
     }
 }
 
+fn player_command(exe: &Path, engine: Engine, args: &[String], capture_stderr: bool) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    if capture_stderr {
+        cmd.stderr(Stdio::piped());
+    }
+    apply_player_env(&mut cmd, engine);
+    cmd
+}
+
 fn spawn_player(
     exe: &Path,
     engine: Engine,
@@ -1122,13 +1126,197 @@ fn spawn_player(
     capture_stderr: bool,
 ) -> Result<Child, String> {
     clear_quarantine(exe);
-    let mut cmd = Command::new(exe);
-    cmd.args(args);
-    if capture_stderr {
-        cmd.stderr(Stdio::piped());
+    #[cfg(target_os = "linux")]
+    {
+        return spawn_from_reaper(exe, engine, args, capture_stderr);
     }
-    apply_player_env(&mut cmd, engine);
-    cmd.spawn().map_err(|err| spawn_failure(exe, err))
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut child = player_command(exe, engine, args, capture_stderr)
+            .spawn()
+            .map_err(|err| spawn_failure(exe, err))?;
+        #[cfg(windows)]
+        if let Err(err) = assign_player_job(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        Ok(child)
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct SpawnOrder {
+    exe: PathBuf,
+    engine: Engine,
+    args: Vec<String>,
+    capture_stderr: bool,
+    reply: mpsc::Sender<Result<Child, String>>,
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_from_reaper(
+    exe: &Path,
+    engine: Engine,
+    args: &[String],
+    capture_stderr: bool,
+) -> Result<Child, String> {
+    let (tx, rx) = mpsc::channel();
+    reaper()
+        .send(SpawnOrder {
+            exe: exe.to_path_buf(),
+            engine,
+            args: args.to_vec(),
+            capture_stderr,
+            reply: tx,
+        })
+        .map_err(|_| "The player spawner has stopped.".to_string())?;
+    rx.recv()
+        .map_err(|_| "The player spawner has stopped.".to_string())?
+}
+
+#[cfg(target_os = "linux")]
+fn reaper() -> &'static mpsc::Sender<SpawnOrder> {
+    use std::sync::OnceLock;
+    static REAPER: OnceLock<mpsc::Sender<SpawnOrder>> = OnceLock::new();
+    REAPER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<SpawnOrder>();
+        std::thread::Builder::new()
+            .name("player-spawner".into())
+            .spawn(move || {
+                while let Ok(order) = rx.recv() {
+                    let result = spawn_reaped(&order);
+                    let _ = order.reply.send(result);
+                }
+            })
+            .expect("player spawner");
+        tx
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_reaped(order: &SpawnOrder) -> Result<Child, String> {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = player_command(
+        &order.exe,
+        order.engine,
+        &order.args,
+        order.capture_stderr,
+    );
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            if libc::getppid() == 1 {
+                libc::raise(libc::SIGKILL);
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn()
+        .map_err(|err| spawn_failure(&order.exe, err))
+}
+
+#[cfg(windows)]
+fn assign_player_job(child: &Child) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    let job = player_job()?;
+    let ok = unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as isize) };
+    if ok == 0 {
+        return Err(format!(
+            "could not tie the player to AquaStar NEO ({})",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn player_job() -> Result<isize, String> {
+    use std::sync::OnceLock;
+    static JOB: OnceLock<Result<isize, String>> = OnceLock::new();
+    JOB.get_or_init(|| unsafe { open_player_job() }).clone()
+}
+
+#[cfg(windows)]
+unsafe fn open_player_job() -> Result<isize, String> {
+    let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+    if job == 0 {
+        return Err(format!(
+            "could not tie players to AquaStar NEO ({})",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut info: ExtendedLimit = std::mem::zeroed();
+    info.basic.limit_flags = 0x2000;
+    let ok = SetInformationJobObject(
+        job,
+        9,
+        &info as *const ExtendedLimit as *const u8,
+        std::mem::size_of::<ExtendedLimit>() as u32,
+    );
+    if ok == 0 {
+        CloseHandle(job);
+        return Err(format!(
+            "could not tie players to AquaStar NEO ({})",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(job)
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ExtendedLimit {
+    basic: BasicLimit,
+    read_ops: u64,
+    write_ops: u64,
+    other_ops: u64,
+    read_bytes: u64,
+    write_bytes: u64,
+    other_bytes: u64,
+    process_memory: usize,
+    job_memory: usize,
+    peak_process: usize,
+    peak_job: usize,
+}
+
+#[cfg(all(windows, target_pointer_width = "64"))]
+#[repr(C)]
+struct BasicLimit {
+    per_process_user_time: i64,
+    per_job_user_time: i64,
+    limit_flags: u32,
+    _pad0: u32,
+    minimum_working_set: usize,
+    maximum_working_set: usize,
+    active_process_limit: u32,
+    _pad1: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[cfg(all(windows, target_pointer_width = "32"))]
+#[repr(C)]
+struct BasicLimit {
+    per_process_user_time: i64,
+    per_job_user_time: i64,
+    limit_flags: u32,
+    minimum_working_set: usize,
+    maximum_working_set: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateJobObjectW(attrs: *const u8, name: *const u16) -> isize;
+    fn SetInformationJobObject(job: isize, class: i32, info: *const u8, len: u32) -> i32;
+    fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+    fn CloseHandle(handle: isize) -> i32;
 }
 
 struct StderrTail {
@@ -1306,6 +1494,12 @@ fn safe_backend_name() -> &'static str {
 
 fn locate(pin: &catalog::Pin, roots: &PlayerRoots) -> Option<catalog::Source> {
     let updated = roots.app_data().join(&pin.dir);
+    if let Some(bundled) = roots.bundled() {
+        let dir = bundled.join(&pin.dir);
+        if catalog::judge(&dir, pin) == catalog::TreeJudge::Match {
+            return Some(catalog::Source::Bundled(dir.join(&pin.exe)));
+        }
+    }
     if catalog::judge(&updated, pin) == catalog::TreeJudge::Match {
         return Some(catalog::Source::Updated(updated.join(&pin.exe)));
     }
@@ -1319,6 +1513,82 @@ fn locate(pin: &catalog::Pin, roots: &PlayerRoots) -> Option<catalog::Source> {
         return Some(catalog::Source::Cached(updated.join(&pin.exe)));
     }
     None
+}
+
+fn resolve_exe(pin: &catalog::Pin, roots: &PlayerRoots) -> Result<PathBuf, String> {
+    match locate(pin, roots) {
+        Some(source) => {
+            let claimed = source.path().parent().is_some_and(|dir| {
+                catalog::judge(dir, pin) == catalog::TreeJudge::Match
+            });
+            if claimed && binary_ok(source.path(), pin.binary_sha256.as_deref()).is_err() {
+                return recover_player(pin, roots, &source);
+            }
+            Ok(source.path().to_path_buf())
+        }
+        None => catalog::publish(pin, roots.app_data()),
+    }
+}
+
+fn recover_player(
+    pin: &catalog::Pin,
+    roots: &PlayerRoots,
+    source: &catalog::Source,
+) -> Result<PathBuf, String> {
+    match source {
+        catalog::Source::Bundled(_) => {
+            let updated = roots.app_data().join(&pin.dir);
+            if catalog::judge(&updated, pin) == catalog::TreeJudge::Match {
+                let path = updated.join(&pin.exe);
+                if binary_ok(&path, pin.binary_sha256.as_deref()).is_ok() {
+                    return Ok(path);
+                }
+                let _ = std::fs::remove_file(updated.join(catalog::STAMP_NAME));
+            }
+            catalog::publish(pin, roots.app_data())
+        }
+        catalog::Source::Updated(path) | catalog::Source::Cached(path) => {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::remove_file(parent.join(catalog::STAMP_NAME));
+            }
+            catalog::publish(pin, roots.app_data())
+        }
+    }
+}
+
+fn binary_ok(path: &Path, expected: Option<&str>) -> Result<(), String> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    use std::time::SystemTime;
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, SystemTime, String)>>> = OnceLock::new();
+    let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let fingerprint = (
+        metadata.len(),
+        metadata.modified().map_err(|e| e.to_string())?,
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((len, modified, sha)) = cache.lock().unwrap().get(path) {
+        if *len == fingerprint.0 && *modified == fingerprint.1 && sha == expected {
+            return Ok(());
+        }
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let got = format!("{:x}", Sha256::digest(bytes));
+    if got != expected {
+        return Err(format!(
+            "{} sha256 {got} does not match the pinned binary",
+            path.display()
+        ));
+    }
+    cache.lock().unwrap().insert(
+        path.to_path_buf(),
+        (fingerprint.0, fingerprint.1, expected.to_string()),
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1431,6 +1701,27 @@ mod locate_tests {
     }
 
     #[test]
+    fn a_matching_bundled_stamp_beats_an_updated_copy() {
+        let pin = host_pin();
+        let base = scratch("both-stamps");
+        let app_data_dir = base.join("app");
+        let resource = base.join("resource");
+        let live = app_data_dir.join("players").join(&pin.dir);
+        touch_exe(&live.join(&pin.exe));
+        fs::write(live.join(catalog::STAMP_NAME), format!("{}\n", pin.sha256)).unwrap();
+        let bundled = resource.join("players").join(&pin.dir);
+        touch_exe(&bundled.join(&pin.exe));
+        fs::write(
+            bundled.join(catalog::STAMP_NAME),
+            format!("{}\n", pin.sha256),
+        )
+        .unwrap();
+        let source = locate(&pin, &roots(&app_data_dir, Some(&resource))).unwrap();
+        assert!(matches!(source, catalog::Source::Bundled(_)));
+        assert_eq!(source.path(), bundled.join(&pin.exe));
+    }
+
+    #[test]
     fn a_matching_stamp_beats_a_bundled_exe() {
         let pin = host_pin();
         let base = scratch("stamp");
@@ -1510,6 +1801,20 @@ mod locate_tests {
         let built = roots(&app_data_dir, Some(&resource));
         assert!(locate(&pin, &built).is_none());
         assert_ne!(built.app_data(), built.bundled().unwrap());
+    }
+
+    #[test]
+    fn a_binary_hash_is_cached_until_the_file_changes() {
+        use sha2::{Digest, Sha256};
+        let dir = scratch("binary-hash");
+        let path = dir.join("player");
+        fs::write(&path, b"player-bytes").unwrap();
+        let expected = format!("{:x}", Sha256::digest(b"player-bytes"));
+        binary_ok(&path, Some(&expected)).unwrap();
+        binary_ok(&path, Some(&expected)).unwrap();
+        fs::write(&path, b"player-bytes-changed").unwrap();
+        assert!(binary_ok(&path, Some(&expected)).is_err());
+        assert!(binary_ok(dir.join("missing").as_path(), None).is_ok());
     }
 }
 

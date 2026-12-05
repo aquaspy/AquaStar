@@ -131,6 +131,8 @@ function Publish-Player($dir, $sha, $url, $kind, $exe, $extract, $binarySha, $ar
     if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force }
 }
 
+$fetchFlash = $env:AQUASTAR_FETCH_FLASH -eq "1"
+$skippedFlash = 0
 $hostArch = switch ($env:PROCESSOR_ARCHITECTURE) {
     "AMD64" { "x86_64" }
     "ARM64" { "aarch64" }
@@ -145,13 +147,17 @@ foreach ($player in $json.players) {
         if ($null -ne $art.also) { $also = @($art.also) }
         if ($art.os -ne "windows") { continue }
         if ($art.arch -ne $hostArch -and $also -notcontains $hostArch) { continue }
+        if ($player.engine -eq "flash" -and -not $fetchFlash) {
+            $skippedFlash++
+            continue
+        }
         if (-not $selected.Contains($art.dir)) { $selected.Add($art.dir) }
         $inner = ""
         if ($null -ne $art.innerSha256) { $inner = [string]$art.innerSha256 }
         Publish-Player $art.dir $art.sha256 $art.url $art.kind $art.exe $art.extract $art.binarySha256 $art.arch $inner
     }
 }
-if ($selected.Count -eq 0) { throw "players.json has no windows artifacts" }
+if ($selected.Count -eq 0 -and $skippedFlash -eq 0) { throw "players.json has no windows artifacts" }
 
 Get-ChildItem -Force -Directory -LiteralPath $dest | ForEach-Object {
     $name = $_.Name
@@ -159,4 +165,8 @@ Get-ChildItem -Force -Directory -LiteralPath $dest | ForEach-Object {
     if (-not $selected.Contains($name) -and -not $staging) {
         Remove-Item -LiteralPath $_.FullName -Recurse -Force
     }
+}
+if ($selected.Count -eq 0) {
+    Write-Host "Flash is downloaded on first use."
+    exit 0
 }

@@ -8,6 +8,8 @@ use std::sync::Mutex;
 use tauri::Manager;
 
 type Binding = (String, String);
+pub(crate) use super::portal_ids::{portal_action, portal_id};
+
 struct Registration {
     bindings: Vec<Binding>,
     stop: tauri::async_runtime::Sender<()>,
@@ -64,15 +66,27 @@ pub fn sync(app: &tauri::AppHandle) {
     let mut bindings = Vec::new();
     if !app.state::<crate::Players>().capture_pids().is_empty() {
         let merged = crate::profile::merged_settings(&crate::profile::live_files());
+        let mut ordinals = std::collections::HashMap::<String, usize>::new();
         for bind in crate::manifest::keybinds() {
             if matches!(bind.id.as_str(), "sshot" | "record") && super::gnome_shortcuts_enabled(app)
             {
                 continue;
             }
             for accel in crate::manifest::accelerators(&bind, merged.get(&bind.id)) {
+                let ordinal = ordinals.entry(bind.id.clone()).or_insert(0);
+                let id = portal_id(&bind.id, *ordinal);
+                *ordinal += 1;
                 if let Some(accel) = crate::profile::parse_accelerator(&accel) {
-                    bindings.push((bind.id.clone(), trigger(&accel)));
+                    bindings.push((id, trigger(&accel)));
                 }
+            }
+        }
+        for (action, accel) in crate::extra_shortcut_chords(app) {
+            let ordinal = ordinals.entry(action.clone()).or_insert(0);
+            let id = portal_id(&action, *ordinal);
+            *ordinal += 1;
+            if let Some(accel) = crate::profile::parse_accelerator(&accel) {
+                bindings.push((id, trigger(&accel)));
             }
         }
     }
@@ -95,7 +109,9 @@ pub fn sync(app: &tauri::AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let result = async {
-            crate::portal_identity::register().await?;
+            if let Err(error) = crate::portal_identity::register().await {
+                eprintln!("aquastar-neo: {error}");
+            }
             let portal = GlobalShortcuts::new().await.map_err(|e| e.to_string())?;
             let session = portal.create_session().await.map_err(|e| e.to_string())?;
             let result = async {
@@ -106,9 +122,8 @@ pub fn sync(app: &tauri::AppHandle) {
                     .map_err(|e| e.to_string())?;
                 let shortcuts: Vec<_> = bindings
                     .iter()
-                    .enumerate()
-                    .map(|(index, (action, key))| {
-                        NewShortcut::new(format!("{action}-{index}"), description(action))
+                    .map(|(id, key)| {
+                        NewShortcut::new(id.clone(), description(portal_action(id)))
                             .preferred_trigger(Some(key.as_str()))
                     })
                     .collect();
@@ -130,16 +145,10 @@ pub fn sync(app: &tauri::AppHandle) {
                             if Some(event.session_handle().as_str()) != session_path.as_str() {
                                 continue;
                             }
-                            if let Some(index) = event
-                                .shortcut_id()
-                                .rsplit('-')
-                                .next()
-                                .and_then(|s| s.parse::<usize>().ok())
-                            {
-                                if let Some((action, _)) = bindings.get(index) {
-                                    if !app.state::<crate::Players>().capture_pids().is_empty() {
-                                        crate::dispatch(&app, action, false);
-                                    }
+                            let shortcut_id = event.shortcut_id();
+                            if bindings.iter().any(|(id, _)| id == shortcut_id) {
+                                if !app.state::<crate::Players>().capture_pids().is_empty() {
+                                    crate::dispatch(&app, portal_action(shortcut_id), false);
                                 }
                             }
                         }

@@ -18,14 +18,14 @@ use pipewire::{
             ParamType,
         },
         pod::{self, serialize::PodSerializer, Pod},
-        utils::{Direction, Rectangle, SpaTypes},
+        utils::{Direction, Fraction, Rectangle, SpaTypes},
     },
     stream::{StreamFlags, StreamRc},
 };
 use std::{io::Cursor, sync::atomic::Ordering, time::Duration};
 pub fn start(pid: u32, authorization_path: Option<std::path::PathBuf>) -> Result<Frames, String> {
     let frames = Frames::new();
-    let latest = frames.latest.clone();
+    let raw = frames.raw.clone();
     let error = frames.error.clone();
     let stop = frames.stop.clone();
     std::thread::spawn(move || {
@@ -93,7 +93,7 @@ pub fn start(pid: u32, authorization_path: Option<std::path::PathBuf>) -> Result
             let core = context.connect_fd_rc(fd, None).map_err(|e| e.to_string())?;
             let stream=StreamRc::new(core,"AquaStar NEO game capture",properties::properties!{"media.type"=>"Video","media.category"=>"Capture","media.role"=>"Screen"}).map_err(|e|e.to_string())?;
             let errors = error.clone();
-            let received = latest.clone();
+            let received = raw.clone();
             let format_errors = error.clone();
             let _listener = stream
                 .add_local_listener_with_user_data(VideoInfoRaw::default())
@@ -176,78 +176,35 @@ pub fn start(pid: u32, authorization_path: Option<std::path::PathBuf>) -> Result
                                 .then_some((left, top, w, h))
                         })
                         .unwrap_or((0, 0, width, height));
-                    let mut rgba = vec![0; output_width * output_height * 4];
+                    let pixel = match format.format() {
+                        VideoFormat::RGBA => super::RawPixel::Rgba,
+                        VideoFormat::RGBx => super::RawPixel::Rgbx,
+                        VideoFormat::BGRA => super::RawPixel::Bgra,
+                        VideoFormat::BGRx => super::RawPixel::Bgrx,
+                        VideoFormat::RGB => super::RawPixel::Rgb,
+                        _ => return,
+                    };
+                    let mut staged = raw.lock().unwrap().take();
+                    let generation = staged.as_ref().map(|frame| frame.generation).unwrap_or(0);
+                    let mut copied = staged.take().map(|frame| frame.bytes).unwrap_or_default();
+                    copied.clear();
+                    copied.reserve(output_width * output_height * components);
                     for y in 0..output_height {
                         let from = offset + (top + y) * stride + left * components;
-                        let input = &bytes[from..from + output_width * components];
-                        let output = &mut rgba[y * output_width * 4..(y + 1) * output_width * 4];
-                        for (source, pixel) in input
-                            .chunks_exact(components)
-                            .zip(output.chunks_exact_mut(4))
-                        {
-                            match format.format() {
-                                VideoFormat::RGBA | VideoFormat::RGBx | VideoFormat::RGB => {
-                                    pixel[..3].copy_from_slice(&source[..3])
-                                }
-                                VideoFormat::BGRA | VideoFormat::BGRx => {
-                                    pixel[0] = source[2];
-                                    pixel[1] = source[1];
-                                    pixel[2] = source[0];
-                                }
-                                _ => return,
-                            }
-                            pixel[3] = 255;
-                        }
+                        copied.extend_from_slice(&bytes[from..from + output_width * components]);
                     }
-                    *latest.lock().unwrap() = xcap::image::RgbaImage::from_raw(
-                        output_width as u32,
-                        output_height as u32,
-                        rgba,
-                    );
+                    *raw.lock().unwrap() = Some(super::RawCapture {
+                        width: output_width as u32,
+                        height: output_height as u32,
+                        stride: output_width * components,
+                        pixel,
+                        bytes: copied,
+                        generation: generation.wrapping_add(1),
+                    });
                 })
                 .register()
                 .map_err(|e| e.to_string())?;
-            let object = pod::object!(
-                SpaTypes::ObjectParamFormat,
-                ParamType::EnumFormat,
-                pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
-                pod::property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
-                pod::property!(
-                    FormatProperties::VideoFormat,
-                    Choice,
-                    Enum,
-                    Id,
-                    VideoFormat::RGBA,
-                    VideoFormat::RGBA,
-                    VideoFormat::RGBx,
-                    VideoFormat::BGRA,
-                    VideoFormat::BGRx
-                ),
-                pod::property!(
-                    FormatProperties::VideoSize,
-                    Choice,
-                    Range,
-                    Rectangle,
-                    Rectangle {
-                        width: 1280,
-                        height: 720
-                    },
-                    Rectangle {
-                        width: 1,
-                        height: 1
-                    },
-                    Rectangle {
-                        width: 8192,
-                        height: 8192
-                    }
-                ) // Portal streams may advertise a variable 0/1 frame rate or a refresh
-                  // rate above 30 FPS. The recorder samples them on its own 30 FPS clock.
-            );
-            let bytes =
-                PodSerializer::serialize(Cursor::new(Vec::new()), &pod::Value::Object(object))
-                    .map_err(|e| e.to_string())?
-                    .0
-                    .into_inner();
+            let bytes = enum_format_bytes()?;
             let mut params = [Pod::from_bytes(&bytes).ok_or("Invalid video format negotiation")?];
             stream
                 .connect(
@@ -283,6 +240,61 @@ pub fn start(pid: u32, authorization_path: Option<std::path::PathBuf>) -> Result
     Ok(frames)
 }
 
+fn enum_format_bytes() -> Result<Vec<u8>, String> {
+    let object = pod::object!(
+        SpaTypes::ObjectParamFormat,
+        ParamType::EnumFormat,
+        pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
+        pod::property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
+        pod::property!(
+            FormatProperties::VideoFormat,
+            Choice,
+            Enum,
+            Id,
+            VideoFormat::RGBA,
+            VideoFormat::RGBA,
+            VideoFormat::RGBx,
+            VideoFormat::BGRA,
+            VideoFormat::BGRx
+        ),
+        pod::property!(
+            FormatProperties::VideoSize,
+            Choice,
+            Range,
+            Rectangle,
+            Rectangle {
+                width: 1280,
+                height: 720
+            },
+            Rectangle {
+                width: 1,
+                height: 1
+            },
+            Rectangle {
+                width: 8192,
+                height: 8192
+            }
+        ),
+        pod::property!(
+            FormatProperties::VideoMaxFramerate,
+            Choice,
+            Range,
+            Fraction,
+            Fraction {
+                num: super::fps(),
+                denom: 1
+            },
+            Fraction { num: 1, denom: 1 },
+            Fraction {
+                num: super::fps(),
+                denom: 1
+            }
+        ),
+    );
+    PodSerializer::serialize(Cursor::new(Vec::new()), &pod::Value::Object(object))
+        .map(|result| result.0.into_inner())
+        .map_err(|e| e.to_string())
+}
 fn crop_metadata_param() -> Result<Vec<u8>, String> {
     use pipewire::spa::{sys, utils::Id};
     let object = pod::Object {
@@ -304,4 +316,16 @@ fn crop_metadata_param() -> Result<Vec<u8>, String> {
     PodSerializer::serialize(Cursor::new(Vec::new()), &pod::Value::Object(object))
         .map(|result| result.0.into_inner())
         .map_err(|e| e.to_string())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_offer_caps_the_frame_rate_and_does_not_fix_it() {
+        let bytes = enum_format_bytes().unwrap();
+        let capped = FormatProperties::VideoMaxFramerate.as_raw().to_ne_bytes();
+        let fixed = FormatProperties::VideoFramerate.as_raw().to_ne_bytes();
+        assert!(bytes.windows(capped.len()).any(|window| window == capped));
+        assert!(!bytes.windows(fixed.len()).any(|window| window == fixed));
+    }
 }

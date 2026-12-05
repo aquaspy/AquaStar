@@ -82,18 +82,14 @@ Linux notification delivery uses a persistent D-Bus sender so GNOME does not imm
 
 While a tracked game is running, AquaStar NEO registers its saved keybindings through the GlobalShortcuts portal; X11 key grabs do not receive keys from native Wayland player windows. The portal session closes when the game exits or AquaStar NEO shuts down. GNOME's existing opt-in integration remains available. Local builds and AppImages register a stable host portal identity; when absent, a hidden desktop metadata entry is created without replacing existing entries.
 
-Hyprland exposes portal actions but does not apply their `preferred_trigger`. On Omarchy, Preferences → General → **Hyprland shortcuts** can add AquaStar NEO's current saved shortcuts to `~/.config/hypr/bindings.lua`. Setup checks `omarchy menu keybindings --print` first, refuses any trigger already in use, keeps existing AquaStar NEO bindings, and writes a dated backup before changing the file. AquaStar NEO only replaces or removes its own marked section; use the same Preferences controls to update or undo it. When changing a shortcut later, run setup/update again.
+Hyprland exposes portal actions but does not apply their `preferred_trigger`. When `HYPRLAND_INSTANCE_SIGNATURE` is set, AquaStar NEO talks to that instance's command socket and event socket under `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/`. It does not run `hyprctl` or `omarchy`, and it does not edit `bindings.lua` or any other config file.
 
-For other Hyprland configurations, inspect `hyprctl globalshortcuts` while a game is open and bind portal actions with Hyprland's `global` dispatcher. Default IDs for the capture, Wiki, new AQW and DragonFable actions are `io.github.aquaspy.aquastar-lite:sshot-0`, `io.github.aquaspy.aquastar-lite:record-1`, `io.github.aquaspy.aquastar-lite:wiki-4`, `io.github.aquaspy.aquastar-lite:newAqw-8` and `io.github.aquaspy.aquastar-lite:dragon-9`; the numeric suffix can change with custom shortcut settings. In the Lua configuration, for example:
+On the first tracked game, NEO installs one runtime bind per saved shortcut and removes those binds when the last game exits. A Hyprland reload (`configreloaded` on the event socket) installs them again. A trigger that is already present in `j/binds` is skipped; Preferences → General → Hyprland shortcuts lists those chords. The section is status only.
 
-```lua
-hl.bind("F2", hl.dsp.global("io.github.aquaspy.aquastar-lite:sshot-0"))
-hl.bind("CTRL + J", hl.dsp.global("io.github.aquaspy.aquastar-lite:record-1"))
-hl.bind("ALT + W", hl.dsp.global("io.github.aquaspy.aquastar-lite:wiki-4"))
-hl.bind("ALT + N", hl.dsp.global("io.github.aquaspy.aquastar-lite:newAqw-8"))
-hl.bind("ALT + 1", hl.dsp.global("io.github.aquaspy.aquastar-lite:dragon-9"))
-```
+Portal action ids are stable: `sshot`, `record`, `wiki`, `wiki.2` for a second Wiki accelerator, and the same pattern for every other action (`newAqw`, `dragon`, and the rest). The global dispatcher argument is `io.github.aquaspy.aquastar-lite:` plus that id.
 
-Check the actual IDs printed on your system before adding manual bindings. AquaStar NEO's Omarchy integration scopes bindings to AquaStar NEO game windows; manual bindings can be scoped the same way in Lua. Older Hyprland configuration uses `bind = ALT, W, global, io.github.aquaspy.aquastar-lite:wiki-4` and `bind = ALT, N, global, io.github.aquaspy.aquastar-lite:newAqw-8`. Changing a saved accelerator also requires updating manual compositor bindings.
+On Hyprland's Lua config, the bind is `hl.bind` with `auto_consuming`. The callback reads the active window and dispatches the portal global only when that window's pid is NEO or one of its players. If the pid is missing and the window class is `com.artix.GamesLauncher`, the shortcut still runs. Otherwise the key is passed through to the focused window. NEO keeps the returned bind objects and removes them with `:remove()`. It does not call `hl.unbind`, which would delete every bind with the same key text.
+
+On classic hyprlang, NEO sends `keyword bindt` (a transparent bind) so the key still reaches the focused window, and `keyword unbind` when the game exits. That config cannot ask for the active pid inside the bind. Changing a saved accelerator takes effect the next time a game starts.
 
 On the test Hyprland 0.56.2 session, rc.6's direct capture commands already produced window-only PNG and a silent H.264 MP4. Repeated captures of the same live player restored authorization without selecting the window again. This is separate from keyboard registration. Restoring a grant is compositor-dependent and a newly started player still needs a new selection.

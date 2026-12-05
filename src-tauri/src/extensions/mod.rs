@@ -425,7 +425,6 @@ pub(crate) fn open_external(url: &str) -> Result<(), String> {
 
 pub fn install_contributions(app: &tauri::AppHandle) {
     use tauri::menu::{MenuItem, Submenu};
-    use tauri_plugin_global_shortcut::GlobalShortcutExt;
     let state = app.state::<Extensions>();
     let Ok(menu) = Submenu::new(app, "Plugins", true) else {
         return;
@@ -463,6 +462,7 @@ pub fn install_contributions(app: &tauri::AppHandle) {
             };
             let binding = format!("extension:{id}:{}", shortcut.action);
             let book = app.state::<crate::ShortcutBook>();
+            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
             let mut map = book.0.lock().unwrap_or_else(|e| e.into_inner());
             if map.get(&key) == Some(&binding) {
                 continue;
@@ -474,6 +474,9 @@ pub fn install_contributions(app: &tauri::AppHandle) {
                 ));
                 continue;
             }
+            #[cfg(target_os = "macos")]
+            {
+            use tauri_plugin_global_shortcut::GlobalShortcutExt;
             match app.global_shortcut().register(key) {
                 Ok(()) => {
                     map.insert(key, binding);
@@ -482,12 +485,38 @@ pub fn install_contributions(app: &tauri::AppHandle) {
                     state.error(format!("{id}: shortcut {}: {error}", shortcut.accelerator))
                 }
             }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (key, binding, map);
+            }
         }
     }
     if !state.active.is_empty() {
         if let Some(root) = app.menu() {
             let _ = root.append(&menu);
         }
+    }
+    #[cfg(not(target_os = "macos"))]
+    crate::register_saved_shortcuts(app);
+}
+
+impl Extensions {
+    pub(crate) fn shortcut_chords(&self) -> Vec<(String, String)> {
+        let mut chords = Vec::new();
+        for (id, plugin) in &self.active {
+            for shortcut in &plugin.manifest.shortcuts {
+                let accelerator = shortcut.accelerator.trim();
+                if accelerator.is_empty() {
+                    continue;
+                }
+                chords.push((
+                    format!("extension:{id}:{}", shortcut.action),
+                    accelerator.to_string(),
+                ));
+            }
+        }
+        chords
     }
 }
 
