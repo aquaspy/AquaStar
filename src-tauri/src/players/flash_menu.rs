@@ -19,26 +19,115 @@ pub fn replacement_title(current: &str, flash: bool) -> Option<&'static str> {
     replace.then_some(PLAYER_TITLE)
 }
 
+/// How long to retitle a player window from outside the process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchPlan {
+    /// Leave the window alone.
+    Leave,
+    /// Apply until the process exits.
+    UntilExit,
+    /// Apply at most eight times.
+    Bounded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchHost {
+    Linux,
+    Windows,
+    Macos,
+}
+
+impl WatchHost {
+    fn current() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::Linux
+        }
+        #[cfg(windows)]
+        {
+            Self::Windows
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            Self::Macos
+        }
+    }
+}
+
+/// `WAYLAND_DISPLAY` is set, or the session type is `wayland`.
+fn session_is_wayland(wayland_display: Option<&str>, session_type: Option<&str>) -> bool {
+    wayland_display.is_some_and(|value| !value.is_empty())
+        || session_type.is_some_and(|value| value.eq_ignore_ascii_case("wayland"))
+}
+
+fn current_session_is_wayland() -> bool {
+    let display = std::env::var("WAYLAND_DISPLAY").ok();
+    let session = std::env::var("XDG_SESSION_TYPE").ok();
+    session_is_wayland(display.as_deref(), session.as_deref())
+}
+
+fn watch_plan(engine: super::Engine, wayland: bool) -> WatchPlan {
+    watch_plan_for(WatchHost::current(), engine, wayland)
+}
+
+fn watch_plan_for(host: WatchHost, engine: super::Engine, wayland: bool) -> WatchPlan {
+    match host {
+        WatchHost::Macos => WatchPlan::Leave,
+        WatchHost::Linux if matches!(engine, super::Engine::Flash) || wayland => WatchPlan::Leave,
+        WatchHost::Linux => WatchPlan::Bounded,
+        WatchHost::Windows if matches!(engine, super::Engine::Flash) => WatchPlan::UntilExit,
+        WatchHost::Windows => WatchPlan::Bounded,
+    }
+}
+
 /// Keep the player's window title and icon, and on Windows also drop the Flash menu.
 ///
-/// The watch runs until the process exits so a title the player writes when
-/// the movie opens is replaced again. On Linux the Flash projector is handled
-/// by the GTK helper instead. A native Wayland Ruffle window is left alone,
-/// because another process cannot set its title. macOS has no supported way
-/// to retitle the signed projector from outside.
+/// Linux Flash is retitled by the GTK helper. A Wayland window cannot be
+/// retitled from another process. Windows Flash is watched until it exits.
+/// Ruffle is launched with `--title`, so Windows and X11 retry the icon and
+/// title at most eight times. macOS does not retitle the signed projector.
 pub fn watch(engine: super::Engine, pid: u32, stop: Arc<AtomicBool>) {
     #[cfg(any(windows, target_os = "linux"))]
     {
-        #[cfg(target_os = "linux")]
-        if matches!(engine, super::Engine::Flash) {
-            let _ = (pid, stop);
-            return;
+        let wayland = cfg!(target_os = "linux") && current_session_is_wayland();
+        match watch_plan(engine, wayland) {
+            WatchPlan::Leave => {
+                let _ = (pid, stop);
+            }
+            WatchPlan::UntilExit => {
+                std::thread::spawn(move || loop_until_dead(engine, pid, stop));
+            }
+            WatchPlan::Bounded => {
+                std::thread::spawn(move || loop_bounded(engine, pid, stop));
+            }
         }
-        std::thread::spawn(move || loop_until_dead(engine, pid, stop));
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (engine, pid, stop);
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn loop_bounded(engine: super::Engine, pid: u32, stop: Arc<AtomicBool>) {
+    let mut misses = 0u32;
+    for attempt in 0..8 {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        apply(engine, pid);
+        if process_running(pid) {
+            misses = 0;
+        } else {
+            misses += 1;
+            if misses >= 2 {
+                return;
+            }
+        }
+        if attempt == 7 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -483,6 +572,63 @@ mod tests {
         assert!(is_flash_window_class("ShockwaveFlash"));
         assert!(is_flash_window_class("SAFlashPlayer"));
         assert!(!is_flash_window_class("Ruffle"));
+    }
+
+    #[test]
+    fn wayland_session_comes_from_the_display_or_the_session_type() {
+        assert!(session_is_wayland(Some("wayland-0"), None));
+        assert!(session_is_wayland(Some("wayland-0"), Some("x11")));
+        assert!(!session_is_wayland(Some(""), Some("x11")));
+        assert!(!session_is_wayland(None, Some("x11")));
+        assert!(!session_is_wayland(None, None));
+        assert!(session_is_wayland(None, Some("wayland")));
+        assert!(session_is_wayland(None, Some("Wayland")));
+        assert!(!session_is_wayland(None, Some("waylandish")));
+    }
+
+    #[test]
+    fn watch_plan_retitles_only_windows_another_process_can_change() {
+        use super::super::Engine;
+        assert_eq!(
+            watch_plan_for(WatchHost::Linux, Engine::Flash, false),
+            WatchPlan::Leave
+        );
+        assert_eq!(
+            watch_plan_for(WatchHost::Linux, Engine::Flash, true),
+            WatchPlan::Leave
+        );
+        assert_eq!(
+            watch_plan_for(WatchHost::Linux, Engine::Ruffle, true),
+            WatchPlan::Leave
+        );
+        assert_eq!(
+            watch_plan_for(WatchHost::Linux, Engine::Ruffle, false),
+            WatchPlan::Bounded
+        );
+        assert_eq!(
+            watch_plan_for(WatchHost::Windows, Engine::Flash, false),
+            WatchPlan::UntilExit
+        );
+        assert_eq!(
+            watch_plan_for(WatchHost::Windows, Engine::Flash, true),
+            WatchPlan::UntilExit
+        );
+        assert_eq!(
+            watch_plan_for(WatchHost::Windows, Engine::Ruffle, false),
+            WatchPlan::Bounded
+        );
+        assert_eq!(
+            watch_plan_for(WatchHost::Macos, Engine::Flash, false),
+            WatchPlan::Leave
+        );
+        assert_eq!(
+            watch_plan_for(WatchHost::Macos, Engine::Ruffle, true),
+            WatchPlan::Leave
+        );
+        assert_eq!(
+            watch_plan(Engine::Ruffle, false),
+            watch_plan_for(WatchHost::current(), Engine::Ruffle, false)
+        );
     }
 
     #[cfg(target_os = "linux")]

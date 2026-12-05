@@ -47,7 +47,7 @@ The shell uses the operating system's webview. Windows uses WebView2, macOS uses
 
 ## Player matrix
 
-The players that ship are in `players.json`. Ruffle is Artix 8.1.0, The BattleOn Engine, on Linux x64, Windows x64, and macOS. One universal macOS zip covers Apple silicon and Intel. The Flash projector 32.0.0.465 is optional and is never the default. Linux i686, Linux aarch64, and Windows on ARM have no player pin. Windows x86 has the projector only. Artix 3.0.0 removed `--performance-mode`, and 8.1.0 does not have it either. AquaStar NEO does not pass that flag.
+The players that ship are in `players.json`. Ruffle is Artix 8.1.0, The BattleOn Engine, on Linux x64, Windows x64, and macOS. One universal macOS zip covers Apple silicon and Intel. The Flash projector 32.0.0.465 is optional and is never the default. Ruffle is bundled. The projector is downloaded on first launch, on Linux, Windows, and macOS, and the archive SHA-256 is checked. Linux i686, Linux aarch64, and Windows on ARM have no player pin. Windows x86 has the projector only. Artix 3.0.0 removed `--performance-mode`, and 8.1.0 does not have it either. AquaStar NEO does not pass that flag.
 
 | Target | Default | Also available |
 | --- | --- | --- |
@@ -101,7 +101,7 @@ AdventureQuest Worlds content moves out of `plugins/adventure-quest-worlds/` int
 
 Two Linux workarounds already in Lite stay. `WEBKIT_DISABLE_DMABUF_RENDERER=1` avoids the WebKit DMA-BUF memory growth and the NVIDIA blank window. The fontconfig allowlist stops WebKit from scanning a huge font set at startup.
 
-The repo stores pin URLs in `players.json`. The first launch downloads the pinned Artix player and, on targets that have one, the Flash projector. Bundle a player into the installer only after its license allows it.
+The repo stores pin URLs in `players.json`. The package bundles Ruffle. The first launch downloads a missing Ruffle pin and, on targets that have one, the Flash projector. The projector is not in the package. Bundle a player into the installer only after its license allows it.
 
 Before the first commit that changes the product, cut `electron-2.x` from `dev`. That branch is the Electron 2.x line. This plan can live on both branches.
 

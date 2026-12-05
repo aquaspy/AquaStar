@@ -75,6 +75,7 @@ dependencies = [
  "futures-util",
  "gif",
  "gtk",
+ "libc",
  "pipewire",
  "png 0.17.16",
  "rfd",

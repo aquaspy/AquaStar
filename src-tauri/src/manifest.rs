@@ -447,10 +447,36 @@ pub fn install_menu(app: &tauri::AppHandle, lang: &str) -> Result<(), String> {
     let saved = crate::profile::merged_settings(&crate::profile::live_files());
     let menu = Menu::new(app).map_err(|err| err.to_string())?;
     for node in &manifest().menus {
-        append_top(app, &menu, node, lang, &saved)?;
+        append_top(app, &menu, node, lang, &saved, true, false)?;
     }
     app.set_menu(menu).map_err(|err| err.to_string())?;
     Ok(())
+}
+
+pub fn tray_menu(
+    app: &tauri::AppHandle,
+    lang: &str,
+    recording: bool,
+) -> Result<tauri::menu::Menu<tauri::Wry>, String> {
+    use tauri::menu::Menu;
+    let saved = crate::profile::merged_settings(&crate::profile::live_files());
+    let menu = Menu::new(app).map_err(|err| err.to_string())?;
+    for node in &manifest().menus {
+        append_top(app, &menu, node, lang, &saved, false, recording)?;
+    }
+    Ok(menu)
+}
+
+pub(crate) fn tray_item_label(id: Option<&str>, label: String, recording: bool) -> String {
+    if id == Some("record") {
+        if recording {
+            "Stop".into()
+        } else {
+            "Record".into()
+        }
+    } else {
+        label
+    }
 }
 
 fn append_top(
@@ -459,6 +485,8 @@ fn append_top(
     node: &MenuNode,
     lang: &str,
     saved: &Map<String, Value>,
+    accelerators: bool,
+    recording: bool,
 ) -> Result<(), String> {
     use tauri::menu::{MenuItem, Submenu};
     if let Some(children) = &node.items {
@@ -469,15 +497,20 @@ fn append_top(
             true,
         )
         .map_err(|err| err.to_string())?;
-        fill_submenu(app, &submenu, children, lang, saved)?;
+        fill_submenu(app, &submenu, children, lang, saved, accelerators, recording)?;
         menu.append(&submenu).map_err(|err| err.to_string())?;
         return Ok(());
     }
-    let accelerator = node_accelerator(node, saved);
+    let accelerator = accelerators.then(|| node_accelerator(node, saved)).flatten();
+    let label = if accelerators {
+        node_label(lang, node)
+    } else {
+        tray_item_label(node.id.as_deref(), node_label(lang, node), recording)
+    };
     let item = MenuItem::with_id(
         app,
         node.id.clone().unwrap_or_default(),
-        node_label(lang, node),
+        label,
         true,
         accelerator.as_deref(),
     )
@@ -492,6 +525,8 @@ fn fill_submenu(
     nodes: &[MenuNode],
     lang: &str,
     saved: &Map<String, Value>,
+    accelerators: bool,
+    recording: bool,
 ) -> Result<(), String> {
     use tauri::menu::{MenuItem, PredefinedMenuItem, Submenu};
     for node in nodes {
@@ -508,15 +543,20 @@ fn fill_submenu(
                 true,
             )
             .map_err(|err| err.to_string())?;
-            fill_submenu(app, &child, children, lang, saved)?;
+            fill_submenu(app, &child, children, lang, saved, accelerators, recording)?;
             submenu.append(&child).map_err(|err| err.to_string())?;
             continue;
         }
-        let accelerator = node_accelerator(node, saved);
+        let accelerator = accelerators.then(|| node_accelerator(node, saved)).flatten();
+        let label = if accelerators {
+            node_label(lang, node)
+        } else {
+            tray_item_label(node.id.as_deref(), node_label(lang, node), recording)
+        };
         let item = MenuItem::with_id(
             app,
             node.id.clone().unwrap_or_default(),
-            node_label(lang, node),
+            label,
             true,
             accelerator.as_deref(),
         )
@@ -999,6 +1039,26 @@ fn unescape(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tray_names_record_or_stop_and_keeps_other_labels() {
+        assert_eq!(
+            tray_item_label(Some("record"), "Start/Stop Recording".into(), false),
+            "Record"
+        );
+        assert_eq!(
+            tray_item_label(Some("record"), "Start/Stop Recording".into(), true),
+            "Stop"
+        );
+        assert_eq!(
+            tray_item_label(Some("sshot"), "Take Screenshot".into(), true),
+            "Take Screenshot"
+        );
+        assert_eq!(
+            tray_item_label(Some("reminders"), "Reminders".into(), false),
+            "Reminders"
+        );
+    }
 
     #[test]
     fn every_useful_page_url_is_visited() {

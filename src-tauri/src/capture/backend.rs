@@ -12,11 +12,40 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+pub type SharedFrame = Arc<xcap::image::RgbaImage>;
+#[derive(Clone, Copy)]
+pub(super) enum RawPixel {
+    Rgba,
+    Rgbx,
+    Bgra,
+    Bgrx,
+    Rgb,
+}
+pub(super) struct RawCapture {
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    pub pixel: RawPixel,
+    pub bytes: Vec<u8>,
+    pub generation: u64,
+}
 pub fn fps() -> u32 {
     30
 }
+pub fn session_is_wayland(session_type: Option<&str>, wayland_display: Option<&str>) -> bool {
+    if wayland_display.is_some_and(|value| !value.is_empty()) {
+        return true;
+    }
+    session_type.is_some_and(|value| value.eq_ignore_ascii_case("wayland"))
+}
+
 pub fn is_wayland() -> bool {
-    cfg!(target_os = "linux") && std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland")
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let session = std::env::var("XDG_SESSION_TYPE").ok();
+    let display = std::env::var("WAYLAND_DISPLAY").ok();
+    session_is_wayland(session.as_deref(), display.as_deref())
 }
 
 #[derive(Clone, Serialize)]
@@ -228,15 +257,15 @@ fn mac_windows_inner() -> Vec<ListedWindow> {
                 continue;
             };
             let bounds = CFDictionaryGetValue(dict, bounds_key);
-            let (width, height) = if !bounds.is_null() && CFGetTypeID(bounds) == CFDictionaryGetTypeID()
-            {
-                (
-                    number(CFDictionaryGetValue(bounds, width_key)).unwrap_or(0),
-                    number(CFDictionaryGetValue(bounds, height_key)).unwrap_or(0),
-                )
-            } else {
-                (0, 0)
-            };
+            let (width, height) =
+                if !bounds.is_null() && CFGetTypeID(bounds) == CFDictionaryGetTypeID() {
+                    (
+                        number(CFDictionaryGetValue(bounds, width_key)).unwrap_or(0),
+                        number(CFDictionaryGetValue(bounds, height_key)).unwrap_or(0),
+                    )
+                } else {
+                    (0, 0)
+                };
             let mut title = text(CFDictionaryGetValue(dict, name_key));
             if title.is_empty() {
                 title = text(CFDictionaryGetValue(dict, owner_key));
@@ -305,6 +334,15 @@ pub struct Source {
     target: Target,
     native: Option<Frames>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(target_os = "linux")]
+    x11: Option<X11Session>,
+}
+#[cfg(target_os = "linux")]
+struct X11Session {
+    connection: x11::Display,
+    window: Option<xcap::Window>,
+    minimized: bool,
+    checked: Option<std::time::Instant>,
 }
 impl Source {
     pub fn new(
@@ -326,6 +364,7 @@ impl Source {
                 target: target.clone(),
                 native: Some(wayland::start(target.pid, _authorization)?),
                 cancel,
+                x11: None,
             });
         }
         #[cfg(target_os = "macos")]
@@ -341,9 +380,16 @@ impl Source {
             target: target.clone(),
             native: None,
             cancel,
+            #[cfg(target_os = "linux")]
+            x11: x11::Display::open().ok().map(|connection| X11Session {
+                connection,
+                window: window(target).ok(),
+                minimized: false,
+                checked: None,
+            }),
         })
     }
-    pub fn frame(&mut self) -> Result<xcap::image::RgbaImage, String> {
+    pub fn frame(&mut self) -> Result<SharedFrame, String> {
         if self
             .cancel
             .as_ref()
@@ -354,23 +400,72 @@ impl Source {
         if let Some(native) = self.native.as_ref() {
             return native.frame(self.cancel.as_deref());
         }
+        #[cfg(target_os = "linux")]
+        if let Some(session) = self.x11.as_ref() {
+            if let Ok(frame) = session.connection.grab(self.target.id) {
+                return Ok(SharedFrame::new(frame));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if self.x11.is_some() {
+            let owned_window = self.cached_window()?;
+            return owned_window
+                .capture_image()
+                .map(SharedFrame::new)
+                .map_err(|e| format!("Cannot capture game window: {e}"));
+        }
         #[cfg(not(target_os = "macos"))]
         {
             let owned_window = window(&self.target)?;
-            #[cfg(target_os = "linux")]
-            if let Ok(frame) = x11::grab(self.target.id) {
-                return Ok(frame);
-            }
-            owned_window
+            return owned_window
                 .capture_image()
-                .map_err(|e| format!("Cannot capture game window: {e}"))
+                .map(SharedFrame::new)
+                .map_err(|e| format!("Cannot capture game window: {e}"));
         }
         #[cfg(target_os = "macos")]
         self.native.as_ref().unwrap().frame(self.cancel.as_deref())
     }
+    pub fn minimized(&mut self) -> Result<bool, String> {
+        #[cfg(target_os = "linux")]
+        if let Some(session) = self.x11.as_mut() {
+            let now = std::time::Instant::now();
+            if session
+                .checked
+                .is_none_or(|checked| now.saturating_duration_since(checked) >= std::time::Duration::from_secs(1))
+            {
+                if session.window.is_none() {
+                    session.window = window(&self.target).ok();
+                }
+                session.minimized = session
+                    .window
+                    .as_ref()
+                    .and_then(|window| window.is_minimized().ok())
+                    .unwrap_or(false);
+                session.checked = Some(now);
+            }
+            return Ok(session.minimized);
+        }
+        minimized(&self.target)
+    }
+    #[cfg(target_os = "linux")]
+    fn cached_window(&mut self) -> Result<&xcap::Window, String> {
+        let session = self
+            .x11
+            .as_mut()
+            .ok_or_else(|| "The game window has closed.".to_string())?;
+        if session.window.is_none() {
+            session.window = Some(window(&self.target)?);
+        }
+        session
+            .window
+            .as_ref()
+            .ok_or_else(|| "The game window has closed.".into())
+    }
 }
 pub struct Frames {
-    pub latest: Arc<Mutex<Option<xcap::image::RgbaImage>>>,
+    pub latest: Arc<Mutex<Option<SharedFrame>>>,
+    pub raw: Arc<Mutex<Option<RawCapture>>>,
+    converted: Arc<std::sync::atomic::AtomicU64>,
     pub error: Arc<Mutex<Option<String>>>,
     pub stop: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -378,24 +473,47 @@ impl Frames {
     pub fn new() -> Self {
         Self {
             latest: Arc::new(Mutex::new(None)),
+            raw: Arc::new(Mutex::new(None)),
+            converted: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             error: Arc::new(Mutex::new(None)),
             stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
+    pub fn publish(&self, image: xcap::image::RgbaImage) {
+        *self.latest.lock().unwrap() = Some(SharedFrame::new(image));
+    }
+    fn materialize(&self) {
+        use std::sync::atomic::Ordering;
+        let guard = self.raw.lock().unwrap();
+        let Some(raw) = guard.as_ref() else {
+            return;
+        };
+        if raw.generation == self.converted.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(image) = rgba_from_raw(raw) else {
+            return;
+        };
+        let generation = raw.generation;
+        drop(guard);
+        *self.latest.lock().unwrap() = Some(SharedFrame::new(image));
+        self.converted.store(generation, Ordering::SeqCst);
+    }
     fn frame(
         &self,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<xcap::image::RgbaImage, String> {
+    ) -> Result<SharedFrame, String> {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
+            self.materialize();
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
                 return Err("Capture canceled.".into());
             }
             if let Some(error) = self.error.lock().unwrap().clone() {
                 return Err(error);
             }
-            if let Some(image) = self.latest.lock().unwrap().as_ref() {
-                return Ok(image.clone());
+            if let Some(image) = self.latest.lock().unwrap().clone() {
+                return Ok(image);
             }
             if Instant::now() > deadline {
                 return Err("No game frames arrived. Check screen capture permission.".into());
@@ -403,6 +521,37 @@ impl Frames {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+}
+fn rgba_from_raw(raw: &RawCapture) -> Option<xcap::image::RgbaImage> {
+    let width = raw.width as usize;
+    let height = raw.height as usize;
+    let components = match raw.pixel {
+        RawPixel::Rgb => 3,
+        _ => 4,
+    };
+    if width == 0 || height == 0 || raw.stride < width * components {
+        return None;
+    }
+    let mut out = vec![0u8; width * height * 4];
+    for y in 0..height {
+        let from = y * raw.stride;
+        let row = raw.bytes.get(from..from + width * components)?;
+        let dest = &mut out[y * width * 4..(y + 1) * width * 4];
+        for (source, pixel) in row.chunks_exact(components).zip(dest.chunks_exact_mut(4)) {
+            match raw.pixel {
+                RawPixel::Rgba | RawPixel::Rgbx | RawPixel::Rgb => {
+                    pixel[..3].copy_from_slice(&source[..3]);
+                }
+                RawPixel::Bgra | RawPixel::Bgrx => {
+                    pixel[0] = source[2];
+                    pixel[1] = source[1];
+                    pixel[2] = source[0];
+                }
+            }
+            pixel[3] = 255;
+        }
+    }
+    xcap::image::RgbaImage::from_raw(raw.width, raw.height, out)
 }
 impl Drop for Frames {
     fn drop(&mut self) {
@@ -485,7 +634,10 @@ fn mac_activate() {
 /// for permission; an authorized capture must leave the game focused.
 #[cfg(target_os = "macos")]
 fn mac_prepare_screen_capture() -> bool {
-    use std::{ffi::c_void, sync::atomic::{AtomicBool, Ordering}};
+    use std::{
+        ffi::c_void,
+        sync::atomic::{AtomicBool, Ordering},
+    };
     static ALLOWED: AtomicBool = AtomicBool::new(false);
     extern "C" {
         // C `dispatch_get_main_queue()` is `&_dispatch_main_q`.
@@ -592,7 +744,8 @@ fn mac_frames(target: &Target) -> Result<Frames, String> {
                 }
                 let mut bytes = vec![0; length as usize];
                 output.read_exact(&mut bytes).map_err(|e| e.to_string())?;
-                *latest.lock().unwrap() = xcap::image::RgbaImage::from_raw(width, height, bytes);
+                *latest.lock().unwrap() =
+                    xcap::image::RgbaImage::from_raw(width, height, bytes).map(SharedFrame::new);
             }
             Ok(())
         })();
@@ -626,7 +779,48 @@ fn native_capture_error(fallback: String, helper_error: &Arc<Mutex<String>>) -> 
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_wayland_display_wins_over_the_session_type() {
+        assert!(super::session_is_wayland(Some("x11"), Some("wayland-0")));
+        assert!(super::session_is_wayland(None, Some("wayland-0")));
+        assert!(!super::session_is_wayland(Some("x11"), Some("")));
+        assert!(!super::session_is_wayland(Some("x11"), None));
+        assert!(super::session_is_wayland(Some("wayland"), None));
+        assert!(super::session_is_wayland(Some("Wayland"), None));
+        assert!(!super::session_is_wayland(None, None));
+    }
+
     use super::*;
+    #[test]
+    fn a_held_frame_is_shared_until_the_next_publish() {
+        use xcap::image::{Rgba, RgbaImage};
+        let frames = Frames::new();
+        frames.publish(RgbaImage::from_pixel(2, 2, Rgba([1, 2, 3, 255])));
+        let first = frames.frame(None).unwrap();
+        let second = frames.frame(None).unwrap();
+        assert!(SharedFrame::ptr_eq(&first, &second));
+        frames.publish(RgbaImage::from_pixel(2, 2, Rgba([9, 9, 9, 255])));
+        let third = frames.frame(None).unwrap();
+        assert!(!SharedFrame::ptr_eq(&first, &third));
+        assert_eq!(third.get_pixel(0, 0).0, [9, 9, 9, 255]);
+    }
+    #[test]
+    fn a_raw_frame_is_converted_when_it_is_read() {
+        let frames = Frames::new();
+        *frames.raw.lock().unwrap() = Some(RawCapture {
+            width: 1,
+            height: 1,
+            stride: 4,
+            pixel: RawPixel::Bgra,
+            bytes: vec![1, 2, 3, 4],
+            generation: 1,
+        });
+        assert!(frames.latest.lock().unwrap().is_none());
+        let image = frames.frame(None).unwrap();
+        assert_eq!(image.get_pixel(0, 0).0, [3, 2, 1, 255]);
+        let again = frames.frame(None).unwrap();
+        assert!(SharedFrame::ptr_eq(&image, &again));
+    }
     fn t(id: u32, focused: bool) -> Target {
         Target {
             id,
