@@ -5,6 +5,7 @@ mod ads;
 mod capture;
 mod cli;
 mod extensions;
+mod focus_scope;
 #[cfg(target_os = "linux")]
 mod fonts;
 mod hyprland_ipc;
@@ -761,7 +762,12 @@ async fn open_inventory_item_wiki(app: tauri::AppHandle, item_name: String) -> R
     .await
 }
 
-struct TimerShortcut(std::sync::Mutex<Option<tauri_plugin_global_shortcut::Shortcut>>);
+struct TimerState {
+    key: Option<String>,
+    shortcut: Option<tauri_plugin_global_shortcut::Shortcut>,
+    live: bool,
+}
+struct TimerShortcut(std::sync::Mutex<TimerState>);
 struct ShortcutBook(
     std::sync::Mutex<std::collections::HashMap<tauri_plugin_global_shortcut::Shortcut, String>>,
 );
@@ -818,11 +824,18 @@ fn set_strategy_timer_shortcut(app: tauri::AppHandle, key: String) -> serde_json
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
     let state = app.state::<TimerShortcut>();
     let mut slot = state.0.lock().unwrap_or_else(|err| err.into_inner());
-    if let Some(previous) = slot.take() {
-        let _ = app.global_shortcut().unregister(previous);
+    if slot.live {
+        if let Some(previous) = slot.shortcut.take() {
+            let _ = app.global_shortcut().unregister(previous);
+        }
     }
+    slot.live = false;
+    slot.shortcut = None;
+    slot.key = None;
     let key = key.trim();
     if key.is_empty() {
+        drop(slot);
+        refresh_scoped_shortcuts(&app);
         return serde_json::json!({ "ok": true });
     }
     let Some(accel) = profile::parse_accelerator(key) else {
@@ -831,9 +844,19 @@ fn set_strategy_timer_shortcut(app: tauri::AppHandle, key: String) -> serde_json
     let Some(shortcut) = shortcut_from(&accel) else {
         return serde_json::json!({ "ok": false, "error": "invalid" });
     };
+    slot.key = Some(key.to_string());
+    slot.shortcut = Some(shortcut);
+    let register_now = cfg!(target_os = "macos") || shortcut_scope_active(&app);
+    if !register_now {
+        drop(slot);
+        refresh_scoped_shortcuts(&app);
+        return serde_json::json!({ "ok": true });
+    }
     match app.global_shortcut().register(shortcut) {
         Ok(()) => {
-            *slot = Some(shortcut);
+            slot.live = true;
+            drop(slot);
+            refresh_scoped_shortcuts(&app);
             serde_json::json!({ "ok": true })
         }
         Err(_) => serde_json::json!({ "ok": false, "error": "unavailable" }),
@@ -845,9 +868,18 @@ fn clear_strategy_timer_shortcut(app: tauri::AppHandle) {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
     let state = app.state::<TimerShortcut>();
     let mut slot = state.0.lock().unwrap_or_else(|err| err.into_inner());
-    if let Some(previous) = slot.take() {
-        let _ = app.global_shortcut().unregister(previous);
+    if slot.live {
+        if let Some(previous) = slot.shortcut.take() {
+            let _ = app.global_shortcut().unregister(previous);
+        }
     }
+    *slot = TimerState {
+        key: None,
+        shortcut: None,
+        live: false,
+    };
+    drop(slot);
+    refresh_scoped_shortcuts(&app);
 }
 
 #[tauri::command]
@@ -1047,6 +1079,10 @@ fn dispatch(app: &tauri::AppHandle, id: &str, from_menu: bool) {
     if !begin_shortcut_action(id) {
         return;
     }
+    if id == "strategy-timer" {
+        toggle_strategy_timer(app);
+        return;
+    }
     if extensions::dispatch_action(app, id) {
         return;
     }
@@ -1159,7 +1195,20 @@ fn extension_bindings(
     kept
 }
 
-fn register_saved_shortcuts(app: &tauri::AppHandle) {
+fn toggle_strategy_timer(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("strategy") {
+        let _ = window.eval("window.__aquastarTimerToggle&&window.__aquastarTimerToggle()");
+    }
+}
+
+fn refresh_scoped_shortcuts(app: &tauri::AppHandle) {
+    #[cfg(not(target_os = "macos"))]
+    register_saved_shortcuts(app);
+    #[cfg(target_os = "macos")]
+    let _ = app;
+}
+
+pub(crate) fn register_saved_shortcuts(app: &tauri::AppHandle) {
     let app = app.clone();
     // Setup runs on the main thread, so this closure runs inline and the book
     // is populated before plugin contributions read it. The presence reaper
@@ -1191,7 +1240,8 @@ fn register_saved_shortcuts_inner(app: &tauri::AppHandle, trace: Option<&mut Hid
         let phase_started = trace.as_ref().map(|_| Instant::now());
         capture::wayland_shortcuts::sync(app);
         let pids = app.state::<Players>().capture_pids();
-        hyprland_shortcuts::sync_running(!pids.is_empty(), &pids);
+        let extras = extra_shortcut_chords(app);
+        hyprland_shortcuts::sync_running(!pids.is_empty(), &pids, &extras);
         if let (Some(trace), Some(started)) = (trace.as_deref_mut(), phase_started) {
             trace.wayland_shortcut_sync_ms = started.elapsed().as_secs_f64() * 1000.0;
         }
@@ -1216,6 +1266,8 @@ fn register_saved_shortcuts_inner(app: &tauri::AppHandle, trace: Option<&mut Hid
         .0
         .lock()
         .unwrap_or_else(|err| err.into_inner()) = next;
+    #[cfg(not(target_os = "macos"))]
+    sync_strategy_timer(app, shortcut_scope_active(app));
     if let (Some(trace), Some(started)) = (trace.as_deref_mut(), total_started) {
         trace.shortcut_total_ms = started.elapsed().as_secs_f64() * 1000.0;
     }
@@ -1227,8 +1279,10 @@ fn desired_shortcut_book(
 ) -> std::collections::HashMap<tauri_plugin_global_shortcut::Shortcut, String> {
     let mut desired = std::collections::HashMap::new();
     // Wayland has no X11 global shortcuts. Leave app chords out of the book so
-    // the refresh releases them and the portal owns capture.
-    if !capture::is_wayland() {
+    // the refresh releases them and the portal owns capture. Windows and X11
+    // keep the book only while NEO or a player is in front.
+    let active = shortcut_scope_active(app);
+    if active {
         let running = !app.state::<Players>().capture_pids().is_empty();
         let merged = profile::merged_settings(&profile::live_files());
         for bind in manifest::keybinds() {
@@ -1258,16 +1312,83 @@ fn desired_shortcut_book(
             }
         }
     }
-    for (shortcut, id) in extension_bindings(old) {
-        if desired.contains_key(&shortcut) {
-            eprintln!(
-                "aquastar-neo: extension shortcut for {id} was not registered (already reserved)"
-            );
-            continue;
+    if cfg!(target_os = "macos") {
+        for (shortcut, id) in extension_bindings(old) {
+            if desired.contains_key(&shortcut) {
+                eprintln!(
+                    "aquastar-neo: extension shortcut for {id} was not registered (already reserved)"
+                );
+                continue;
+            }
+            desired.insert(shortcut, id);
         }
-        desired.insert(shortcut, id);
+    } else if active {
+        for (id, accelerator) in app.state::<extensions::Extensions>().shortcut_chords() {
+            let Some(parsed) = profile::parse_accelerator(&accelerator) else {
+                continue;
+            };
+            let Some(shortcut) = shortcut_from(&parsed) else {
+                continue;
+            };
+            if desired.contains_key(&shortcut) {
+                eprintln!(
+                    "aquastar-neo: extension shortcut for {id} was not registered (already reserved)"
+                );
+                continue;
+            }
+            desired.insert(shortcut, id);
+        }
     }
     desired
+}
+
+fn shortcut_scope_active(app: &tauri::AppHandle) -> bool {
+    let platform = if cfg!(target_os = "macos") {
+        focus_scope::Platform::Macos
+    } else if cfg!(windows) {
+        focus_scope::Platform::Windows
+    } else {
+        focus_scope::Platform::X11
+    };
+    let foreground = if cfg!(target_os = "macos") {
+        true
+    } else {
+        focus_scope::foreground_matches(
+            std::process::id(),
+            &app.state::<Players>().capture_pids(),
+        )
+    };
+    focus_scope::hotkeys_active(platform, capture::is_wayland(), foreground)
+}
+
+pub(crate) fn extra_shortcut_chords(app: &tauri::AppHandle) -> Vec<(String, String)> {
+    let mut chords = app.state::<extensions::Extensions>().shortcut_chords();
+    let timer = app.state::<TimerShortcut>();
+    let slot = timer.0.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(key) = slot.key.clone() {
+        chords.push(("strategy-timer".into(), key));
+    }
+    chords
+}
+
+fn sync_strategy_timer(app: &tauri::AppHandle, active: bool) {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    if capture::is_wayland() {
+        return;
+    }
+    let state = app.state::<TimerShortcut>();
+    let mut slot = state.0.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(shortcut) = slot.shortcut else {
+        return;
+    };
+    if active && !slot.live {
+        if app.global_shortcut().register(shortcut).is_ok() {
+            slot.live = true;
+        }
+    } else if !active && slot.live {
+        let _ = app.global_shortcut().unregister(shortcut);
+        slot.live = false;
+    }
 }
 
 fn commit_shortcut_book(
@@ -1473,13 +1594,9 @@ fn main() {
                     }
                     let timer = app.state::<TimerShortcut>();
                     let slot = timer.0.lock().unwrap_or_else(|err| err.into_inner());
-                    if slot.as_ref() == Some(shortcut) {
+                    if slot.live && slot.shortcut.as_ref() == Some(shortcut) {
                         drop(slot);
-                        if let Some(window) = app.get_webview_window("strategy") {
-                            let _ = window.eval(
-                                "window.__aquastarTimerToggle&&window.__aquastarTimerToggle()",
-                            );
-                        }
+                        toggle_strategy_timer(app);
                         return;
                     }
                     drop(slot);
@@ -1500,7 +1617,11 @@ fn main() {
         .manage(studio::StudioState::default())
         .manage(capture::CaptureState::default())
         .manage(RestartAdmission::default())
-        .manage(TimerShortcut(std::sync::Mutex::new(None)))
+        .manage(TimerShortcut(std::sync::Mutex::new(TimerState {
+            key: None,
+            shortcut: None,
+            live: false,
+        })))
         .manage(ShortcutBook(std::sync::Mutex::new(
             std::collections::HashMap::new(),
         )))
@@ -1603,6 +1724,8 @@ fn main() {
             app.handle().on_menu_event(|app, event| {
                 dispatch(app, event.id().0.as_str(), true);
             });
+            #[cfg(not(target_os = "macos"))]
+            focus_scope::start(app.handle().clone());
             register_saved_shortcuts(app.handle());
             extensions::install_contributions(app.handle());
             if cli::capture_action(&args).is_some() {

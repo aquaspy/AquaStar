@@ -63,8 +63,8 @@ pub fn remove() -> Result<SetupStatus, String> {
     Ok(status())
 }
 
-pub(crate) fn sync_running(running: bool, pids: &[u32]) {
-    crate::hyprland_ipc::sync_running(running, pids);
+pub(crate) fn sync_running(running: bool, pids: &[u32], extras: &[(String, String)]) {
+    crate::hyprland_ipc::sync_running(running, pids, extras);
 }
 
 #[cfg(test)]

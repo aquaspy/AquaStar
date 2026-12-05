@@ -81,6 +81,14 @@ pub fn sync(app: &tauri::AppHandle) {
                 }
             }
         }
+        for (action, accel) in crate::extra_shortcut_chords(app) {
+            let ordinal = ordinals.entry(action.clone()).or_insert(0);
+            let id = portal_id(&action, *ordinal);
+            *ordinal += 1;
+            if let Some(accel) = crate::profile::parse_accelerator(&accel) {
+                bindings.push((id, trigger(&accel)));
+            }
+        }
     }
     let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
     if active.as_ref().is_some_and(|r| r.bindings == bindings) {

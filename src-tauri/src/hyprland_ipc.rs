@@ -176,6 +176,28 @@ pub(crate) fn planned_chords() -> Vec<Chord> {
     chords
 }
 
+fn chords_from_pairs(pairs: &[(String, String)]) -> Vec<Chord> {
+    let mut ordinals = std::collections::HashMap::<String, usize>::new();
+    let mut chords = Vec::new();
+    for (action, accelerator) in pairs {
+        let ordinal = ordinals.entry(action.clone()).or_insert(0);
+        let portal_id = crate::capture::portal_ids::portal_id(action, *ordinal);
+        *ordinal += 1;
+        let Some(parsed) = crate::profile::parse_accelerator(accelerator) else {
+            continue;
+        };
+        let Some(trigger) = hyprland_trigger(&parsed) else {
+            continue;
+        };
+        chords.push(Chord {
+            portal_id,
+            trigger,
+            description: action_description(action),
+        });
+    }
+    chords
+}
+
 fn trigger_parts(trigger: &str) -> Option<(u32, String)> {
     let mut tokens: Vec<&str> = trigger.split(" + ").filter(|token| !token.is_empty()).collect();
     let key = tokens.pop()?.to_string();
@@ -336,6 +358,8 @@ struct Runtime {
     generation: u64,
     want_running: bool,
     want_pids: Vec<u32>,
+    extras: Vec<(String, String)>,
+    want_extras: Vec<(String, String)>,
 }
 
 fn runtime() -> &'static std::sync::Mutex<Runtime> {
@@ -353,6 +377,8 @@ fn runtime() -> &'static std::sync::Mutex<Runtime> {
             generation: 0,
             want_running: false,
             want_pids: Vec::new(),
+            extras: Vec::new(),
+            want_extras: Vec::new(),
         })
     })
 }
@@ -365,7 +391,7 @@ pub(crate) fn status_note() -> StatusNote {
     }
 }
 
-pub(crate) fn sync_running(running: bool, game_pids: &[u32]) {
+pub(crate) fn sync_running(running: bool, game_pids: &[u32], extras: &[(String, String)]) {
     #[cfg(unix)]
     {
         let Some(paths) = socket_paths() else {
@@ -386,6 +412,7 @@ pub(crate) fn sync_running(running: bool, game_pids: &[u32]) {
             state.failed = false;
             state.want_running = running;
             state.want_pids = pids;
+            state.want_extras = extras.to_vec();
             if state.busy {
                 false
             } else {
@@ -400,13 +427,16 @@ pub(crate) fn sync_running(running: bool, game_pids: &[u32]) {
     }
     #[cfg(not(unix))]
     {
-        let _ = (running, game_pids);
+        let _ = (running, game_pids, extras);
     }
 }
 
 #[cfg(unix)]
 enum Decision {
-    Install(Vec<u32>),
+    Install {
+        pids: Vec<u32>,
+        extras: Vec<(String, String)>,
+    },
     Pids(Vec<u32>),
     Uninstall,
 }
@@ -467,8 +497,11 @@ fn next_decision(state: &Runtime) -> Option<Decision> {
     if state.failed {
         return None;
     }
-    if state.want_running && !state.installed {
-        Some(Decision::Install(state.want_pids.clone()))
+    if state.want_running && (!state.installed || state.extras != state.want_extras) {
+        Some(Decision::Install {
+            pids: state.want_pids.clone(),
+            extras: state.want_extras.clone(),
+        })
     } else if state.want_running
         && state.installed
         && state.provider == Some(Provider::Lua)
@@ -511,7 +544,7 @@ fn apply(socket: &std::path::Path, decision: Decision) {
     static IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _gate = IO.lock().unwrap_or_else(|error| error.into_inner());
     match decision {
-        Decision::Install(pids) => install_binds(socket, &pids),
+        Decision::Install { pids, extras } => install_binds(socket, &pids, &extras),
         Decision::Pids(pids) => {
             let script = lua_pids_script(&pids);
             let request = framed_request(&format!("eval {script}"), false);
@@ -525,7 +558,7 @@ fn apply(socket: &std::path::Path, decision: Decision) {
 }
 
 #[cfg(unix)]
-fn install_binds(socket: &std::path::Path, pids: &[u32]) {
+fn install_binds(socket: &std::path::Path, pids: &[u32], extras: &[(String, String)]) {
     let Some(provider) = detect_provider(socket) else {
         let mut state = runtime().lock().unwrap_or_else(|error| error.into_inner());
         state.failed = true;
@@ -538,7 +571,8 @@ fn install_binds(socket: &std::path::Path, pids: &[u32]) {
         state.installed = false;
         return;
     };
-    let chords = planned_chords();
+    let mut chords = planned_chords();
+    chords.extend(chords_from_pairs(extras));
     let triggers: Vec<_> = chords.iter().map(|chord| chord.trigger.clone()).collect();
     let Some(skipped) = occupied_triggers(&binds, &triggers) else {
         let mut state = runtime().lock().unwrap_or_else(|error| error.into_inner());
@@ -585,6 +619,11 @@ fn install_binds(socket: &std::path::Path, pids: &[u32]) {
     state.installed = installed;
     state.provider = installed.then_some(provider);
     state.pids = if installed { pids.to_vec() } else { Vec::new() };
+    state.extras = if installed {
+        extras.to_vec()
+    } else {
+        Vec::new()
+    };
     state.skipped = skipped;
 }
 
@@ -615,6 +654,7 @@ fn uninstall_binds(socket: &std::path::Path) {
     let mut state = runtime().lock().unwrap_or_else(|error| error.into_inner());
     state.installed = false;
     state.pids.clear();
+    state.extras.clear();
     state.unbinds.clear();
     state.provider = None;
     state.skipped.clear();
@@ -665,7 +705,14 @@ fn reinstall_after_reload() {
         }
         state.pids.clone()
     };
-    apply(&paths.0, Decision::Install(pids));
+    let extras = {
+        let state = runtime().lock().unwrap_or_else(|error| error.into_inner());
+        state.want_extras.clone()
+    };
+    apply(
+        &paths.0,
+        Decision::Install { pids, extras },
+    );
 }
 
 #[cfg(test)]
