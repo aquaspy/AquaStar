@@ -3,7 +3,7 @@ name: AquaStar Capture Check
 # Builds the bundled media libraries and runs the capture tests on Linux, Windows, and macOS.
 on:
   push:
-    branches: [neo-dev]
+    branches: [neo-dev, chore/neo-review-fixes]
     paths:
       - 'src-tauri/**'
       - 'ui/**'
