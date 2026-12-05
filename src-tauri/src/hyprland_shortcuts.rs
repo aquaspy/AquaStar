@@ -216,12 +216,12 @@ struct PlannedBinding {
 
 fn plan_bindings(unmanaged: &str) -> Result<Vec<PlannedBinding>, String> {
     let settings = crate::profile::merged_settings(&crate::profile::live_files());
-    let mut portal_index = 0usize;
     let mut binds = Vec::new();
     for bind in crate::manifest::keybinds() {
+        let mut ordinal = 0usize;
         for accelerator in crate::manifest::accelerators(&bind, settings.get(&bind.id)) {
-            let portal_id = format!("{}-{portal_index}", bind.id);
-            portal_index += 1;
+            let portal_id = crate::capture::wayland_shortcuts::portal_id(&bind.id, ordinal);
+            ordinal += 1;
             let Some(accelerator) = crate::profile::parse_accelerator(&accelerator) else {
                 continue;
             };
@@ -565,16 +565,16 @@ mod tests {
     #[test]
     fn existing_user_portal_actions_are_not_duplicated() {
         assert!(references_portal_action(
-            "aquastar_capture(\"sshot-0\")",
-            "sshot-0"
+            "aquastar_capture(\"sshot\")",
+            "sshot"
         ));
         assert!(references_portal_action(
-            "hl.dsp.global('record-1')",
-            "record-1"
+            "hl.dsp.global('record')",
+            "record"
         ));
         assert!(!references_portal_action(
-            "hl.dsp.global('wiki-4')",
-            "wiki-40"
+            "hl.dsp.global('wiki.2')",
+            "wiki"
         ));
     }
 
@@ -595,35 +595,37 @@ mod tests {
     fn managed_shortcuts_use_the_same_portal_ids_as_the_runtime() {
         let settings = crate::profile::merged_settings(&crate::profile::live_files());
         let mut ids = Vec::new();
-        let mut index = 0usize;
         for bind in crate::manifest::keybinds() {
+            let mut ordinal = 0usize;
             for _ in crate::manifest::accelerators(&bind, settings.get(&bind.id)) {
-                ids.push(format!("{}-{index}", bind.id));
-                index += 1;
+                ids.push(crate::capture::wayland_shortcuts::portal_id(
+                    &bind.id, ordinal,
+                ));
+                ordinal += 1;
             }
         }
-        assert_eq!(ids[0], "sshot-0");
-        assert_eq!(ids[1], "record-1");
-        assert_eq!(ids[4], "wiki-4");
-        assert_eq!(ids[8], "newAqw-8");
-        assert_eq!(ids[9], "dragon-9");
+        assert_eq!(ids[0], "sshot");
+        assert_eq!(ids[1], "record");
+        assert_eq!(ids[4], "wiki");
+        assert_eq!(ids[8], "newAqw");
+        assert_eq!(ids[9], "dragon");
     }
 
     #[test]
     fn conflict_check_accepts_current_alt_keys_and_rejects_exact_collisions() {
         let planned = vec![
             PlannedBinding {
-                portal_id: "wiki-4".into(),
+                portal_id: "wiki".into(),
                 trigger: "ALT + W".into(),
                 description: "AquaStar NEO AQW Wiki",
             },
             PlannedBinding {
-                portal_id: "newAqw-8".into(),
+                portal_id: "newAqw".into(),
                 trigger: "ALT + N".into(),
                 description: "AquaStar NEO new AQW instance",
             },
             PlannedBinding {
-                portal_id: "dragon-9".into(),
+                portal_id: "dragon".into(),
                 trigger: "ALT + 1".into(),
                 description: "AquaStar NEO DragonFable instance",
             },
@@ -637,11 +639,11 @@ mod tests {
     #[test]
     fn previously_managed_shortcuts_do_not_conflict_during_update() {
         let block = format!(
-            "{BEGIN}\nhl.bind(\"ALT + W\", aquastar_portal_shortcut(\"wiki-4\"), {{ auto_consuming = true, description = \"AquaStar NEO AQW Wiki\" }})\n{END}"
+            "{BEGIN}\nhl.bind(\"ALT + W\", aquastar_portal_shortcut(\"wiki\"), {{ auto_consuming = true, description = \"AquaStar NEO AQW Wiki\" }})\n{END}"
         );
         let old = managed_binding_labels(&block);
         let planned = vec![PlannedBinding {
-            portal_id: "wiki-4".into(),
+            portal_id: "wiki".into(),
             trigger: "ALT + W".into(),
             description: "AquaStar NEO AQW Wiki",
         }];
