@@ -75,15 +75,63 @@ fn command(path: &Path) -> Command {
     }
     command
 }
-pub fn dimensions(width: u32, height: u32) -> Result<(u32, u32), String> {
+pub struct FrameSize {
+    pub raw: (u32, u32),
+    pub encoded: (u32, u32),
+}
+pub fn frame_size(width: u32, height: u32) -> Result<FrameSize, String> {
     if width < 2 || height < 2 || width > 16384 || height > 16384 {
         return Err("Unsupported game window dimensions.".into());
     }
-    let scale = (1920.0 / width as f64).min(1080.0 / height as f64).min(1.0);
-    Ok((
-        ((width as f64 * scale) as u32 / 2 * 2).max(2),
-        ((height as f64 * scale) as u32 / 2 * 2).max(2),
-    ))
+    let raw = (width & !1, height & !1);
+    let scale = (1920.0 / raw.0 as f64)
+        .min(1080.0 / raw.1 as f64)
+        .min(1.0);
+    let encoded = if scale >= 1.0 {
+        raw
+    } else {
+        (
+            ((raw.0 as f64 * scale) as u32 & !1).max(2),
+            ((raw.1 as f64 * scale) as u32 & !1).max(2),
+        )
+    };
+    Ok(FrameSize { raw, encoded })
+}
+pub fn dimensions(width: u32, height: u32) -> Result<(u32, u32), String> {
+    Ok(frame_size(width, height)?.encoded)
+}
+fn fit(image: &xcap::image::RgbaImage, target: (u32, u32)) -> Result<Vec<u8>, String> {
+    let (width, height) = image.dimensions();
+    if width < 2 || height < 2 || target.0 < 2 || target.1 < 2 {
+        return Err("Unsupported game window dimensions.".into());
+    }
+    let even_w = (width & !1) as usize;
+    let even_h = (height & !1) as usize;
+    let dst_w = target.0 as usize;
+    let dst_h = target.1 as usize;
+    let src = image.as_raw();
+    let stride = width as usize * 4;
+    if even_w == dst_w && even_h == dst_h {
+        let mut out = Vec::with_capacity(dst_w * dst_h * 4);
+        for y in 0..dst_h {
+            let from = y * stride;
+            out.extend_from_slice(&src[from..from + dst_w * 4]);
+        }
+        return Ok(out);
+    }
+    let mut out = vec![0u8; dst_w * dst_h * 4];
+    let copy_w = even_w.min(dst_w);
+    let copy_h = even_h.min(dst_h);
+    let src_x = even_w.saturating_sub(dst_w) / 2;
+    let src_y = even_h.saturating_sub(dst_h) / 2;
+    let dst_x = dst_w.saturating_sub(even_w) / 2;
+    let dst_y = dst_h.saturating_sub(even_h) / 2;
+    for row in 0..copy_h {
+        let from = (src_y + row) * stride + src_x * 4;
+        let to = ((dst_y + row) * dst_w + dst_x) * 4;
+        out[to..to + copy_w * 4].copy_from_slice(&src[from..from + copy_w * 4]);
+    }
+    Ok(out)
 }
 struct Process {
     child: Arc<Mutex<Child>>,
@@ -215,16 +263,20 @@ impl Drop for Process {
 }
 pub struct Video {
     process: Process,
-    size: (u32, u32),
+    raw: (u32, u32),
 }
 impl Video {
-    pub fn new(binary: &Path, path: &Path, size: (u32, u32), fps: u32) -> Result<Self, String> {
+    pub fn new(binary: &Path, path: &Path, captured: (u32, u32), fps: u32) -> Result<Self, String> {
+        let sized = frame_size(captured.0, captured.1)?;
         let mut cmd = command(binary);
         let gop = (fps * 2).to_string();
-        let fps = fps.to_string();
-        let dimensions = format!("{}x{}", size.0, size.1);
-        let bitrate = ((size.0 as u64 * size.1 as u64 * 4).clamp(1_000_000, 8_000_000)).to_string();
-        cmd.args([
+        let rate = fps.to_string();
+        let dimensions = format!("{}x{}", sized.raw.0, sized.raw.1);
+        let bitrate = ((sized.encoded.0 as u64 * sized.encoded.1 as u64 * 4)
+            .clamp(1_000_000, 8_000_000))
+            .to_string();
+        let scale = format!("scale={}:{}", sized.encoded.0, sized.encoded.1);
+        let mut args = vec![
             "-hide_banner",
             "-loglevel",
             "error",
@@ -237,9 +289,14 @@ impl Video {
             "-video_size",
             &dimensions,
             "-framerate",
-            &fps,
+            &rate,
             "-i",
             "pipe:0",
+        ];
+        if sized.raw != sized.encoded {
+            args.extend(["-vf", &scale]);
+        }
+        args.extend([
             "-an",
             "-c:v",
             "libopenh264",
@@ -253,11 +310,11 @@ impl Video {
             "yuv420p",
             "-movflags",
             "+frag_keyframe+empty_moov",
-        ])
-        .arg(path);
+        ]);
+        cmd.args(&args).arg(path);
         Ok(Self {
             process: Process::spawn(cmd)?,
-            size,
+            raw: sized.raw,
         })
     }
     pub fn write(&mut self, image: &xcap::image::RgbaImage) -> Result<(), String> {
@@ -268,32 +325,15 @@ impl Video {
         image: &xcap::image::RgbaImage,
         count: u64,
     ) -> Result<(), String> {
-        use xcap::image::{imageops, RgbaImage};
-        if image.dimensions() == self.size {
+        if image.dimensions() == self.raw {
             for _ in 0..count {
                 self.process.write(image.as_raw())?;
             }
             return Ok(());
         }
-        let (width, height) = image.dimensions();
-        let factor = (self.size.0 as f64 / width as f64)
-            .min(self.size.1 as f64 / height as f64)
-            .min(1.0);
-        let scaled = imageops::resize(
-            image,
-            (width as f64 * factor).max(1.0) as u32,
-            (height as f64 * factor).max(1.0) as u32,
-            imageops::FilterType::Triangle,
-        );
-        let mut frame = RgbaImage::new(self.size.0, self.size.1);
-        imageops::overlay(
-            &mut frame,
-            &scaled,
-            ((self.size.0 - scaled.width()) / 2) as i64,
-            ((self.size.1 - scaled.height()) / 2) as i64,
-        );
+        let frame = fit(image, self.raw)?;
         for _ in 0..count {
-            self.process.write(frame.as_raw())?;
+            self.process.write(&frame)?;
         }
         Ok(())
     }
@@ -310,6 +350,92 @@ mod tests {
         assert_eq!(dimensions(3840, 2160).unwrap(), (1920, 1080));
         assert_eq!(dimensions(1280, 720).unwrap(), (1280, 720));
         assert!(dimensions(0, 1).is_err());
+    }
+
+    #[test]
+    fn odd_and_oversized_frames_keep_source_pixels() {
+        use xcap::image::{Rgba, RgbaImage};
+        let cases = [(961u32, 551u32), (1920, 1009), (2560, 1600)];
+        for (width, height) in cases {
+            let sized = frame_size(width, height).unwrap();
+            assert_eq!(sized.raw, (width & !1, height & !1));
+            let image = RgbaImage::from_fn(width, height, |x, y| {
+                Rgba([
+                    (x % 251) as u8,
+                    (y % 251) as u8,
+                    if x + 1 == width || y + 1 == height {
+                        200
+                    } else {
+                        10
+                    },
+                    255,
+                ])
+            });
+            let fitted = fit(&image, sized.raw).unwrap();
+            let (out_w, out_h) = sized.raw;
+            assert_eq!(fitted.len(), out_w as usize * out_h as usize * 4);
+            for (x, y) in [(0, 0), (out_w / 2, out_h / 2), (out_w - 1, out_h - 1)] {
+                let start = ((y * out_w + x) * 4) as usize;
+                assert_eq!(&fitted[start..start + 4], &image.get_pixel(x, y).0);
+            }
+        }
+        assert_eq!(frame_size(961, 551).unwrap().encoded, (960, 550));
+        assert_eq!(frame_size(1920, 1009).unwrap().encoded, (1920, 1008));
+        assert_eq!(frame_size(2560, 1600).unwrap().encoded, (1728, 1080));
+        assert_ne!(
+            frame_size(2560, 1600).unwrap().raw,
+            frame_size(2560, 1600).unwrap().encoded
+        );
+    }
+
+    #[test]
+    fn a_resized_window_is_cropped_or_padded_without_blending() {
+        use xcap::image::{Rgba, RgbaImage};
+        let wide = RgbaImage::from_fn(6, 4, |x, y| Rgba([x as u8, y as u8, 7, 255]));
+        let cropped = fit(&wide, (4, 2)).unwrap();
+        assert_eq!(cropped.len(), 4 * 2 * 4);
+        assert_eq!(&cropped[0..4], &wide.get_pixel(1, 1).0);
+        let small = RgbaImage::from_fn(2, 2, |x, y| Rgba([x as u8 + 1, y as u8 + 1, 9, 255]));
+        let padded = fit(&small, (4, 4)).unwrap();
+        assert_eq!(&padded[0..4], &[0, 0, 0, 0]);
+        let start = ((1 * 4 + 1) * 4) as usize;
+        assert_eq!(&padded[start..start + 4], &small.get_pixel(0, 0).0);
+    }
+
+    #[test]
+    fn ffmpeg_accepts_a_scaled_even_frame() {
+        use std::process::Command;
+        use xcap::image::{Rgba, RgbaImage};
+        let binary = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "media/ffmpeg-{}-{}{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            std::env::consts::EXE_SUFFIX
+        ));
+        if !binary.is_file() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("aquastar-fit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let temporary = dir.join("clip.recording.mp4");
+        let captured = (2000, 1100);
+        let mut video = Video::new(&binary, &temporary, captured, 30).unwrap();
+        let image = RgbaImage::from_pixel(captured.0, captured.1, Rgba([10, 20, 30, 255]));
+        video.write(&image).unwrap();
+        video.finish().unwrap();
+        let probe = Command::new(&binary)
+            .args(["-hide_banner", "-i"])
+            .arg(&temporary)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&probe.stderr);
+        let encoded = frame_size(captured.0, captured.1).unwrap().encoded;
+        assert!(
+            text.contains(&format!("{}x{}", encoded.0, encoded.1)),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

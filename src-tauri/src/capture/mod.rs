@@ -1,11 +1,11 @@
 mod backend;
 pub(crate) use backend::is_wayland;
-#[cfg(target_os = "linux")]
-pub(crate) mod wayland_shortcuts;
 mod encoder;
 mod feedback;
 #[cfg(target_os = "linux")]
 mod shortcuts;
+#[cfg(target_os = "linux")]
+pub(crate) mod wayland_shortcuts;
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -457,9 +457,9 @@ fn record(app: &tauri::AppHandle, state: &CaptureState, prepared: Prepared) -> R
         path,
     } = prepared;
     let temporary = path.with_extension("recording.mp4");
-    let size = encoder::dimensions(first.width(), first.height())?;
     let fps = backend::fps();
-    let mut encoder = encoder::Video::new(&binary, &temporary, size, fps)?;
+    let mut encoder =
+        encoder::Video::new(&binary, &temporary, (first.width(), first.height()), fps)?;
     let started = Instant::now();
     encoder.write(&first)?;
     let border = feedback::RecordingBorder::new(&target);
