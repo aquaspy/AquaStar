@@ -141,13 +141,8 @@
     ];
     const hyprland = element('section', { class: 'pref' },
       element('h2', { class: 'pref-title', text: 'Hyprland shortcuts' }),
-      element('p', { class: 'hint', text: 'Hyprland exposes AquaStar NEO’s shortcut actions but does not assign their keys automatically. On Omarchy, AquaStar NEO checks existing bindings, then can add the current game shortcuts to bindings.lua with a backup. Existing shortcuts are never removed or replaced.' }),
-      element('p', { id: 'hyprland-shortcut-status', class: 'hint', role: 'status', 'aria-live': 'polite', text: 'Checking Omarchy configuration…' }),
-      element('p', { id: 'hyprland-shortcut-path', class: 'hint', text: '' }),
-      element('div', { class: 'preference-actions' },
-        element('button', { type: 'button', id: 'hyprland-shortcut-setup', text: 'Set up / Update shortcuts' }),
-        element('button', { type: 'button', id: 'hyprland-shortcut-remove', text: 'Remove AquaStar NEO shortcuts' })
-      )
+      element('p', { class: 'hint', text: 'While a game is running, AquaStar NEO adds its shortcuts in Hyprland and removes them when the game exits. A key you already bound is left alone.' }),
+      element('p', { id: 'hyprland-shortcut-status', class: 'hint', role: 'status', 'aria-live': 'polite', text: 'Checking Hyprland…' })
     );
     hyprland.hidden = true;
     generalMount.replaceChildren(
@@ -170,48 +165,16 @@
 
   function renderHyprlandShortcuts(section) {
     const status = section.querySelector('#hyprland-shortcut-status');
-    const path = section.querySelector('#hyprland-shortcut-path');
-    const setup = section.querySelector('#hyprland-shortcut-setup');
-    const remove = section.querySelector('#hyprland-shortcut-remove');
-    const refresh = async (message = '') => {
+    const refresh = async () => {
       try {
         const result = await invoke('get_hyprland_shortcut_setup');
         section.hidden = !result.visible;
-        status.textContent = message || result.message;
-        path.textContent = result.path ? `Configuration: ${result.path}` : '';
-        setup.disabled = !result.supported;
-        remove.disabled = !result.installed;
+        status.textContent = result.message;
       } catch (error) {
         section.hidden = true;
         status.textContent = `Could not inspect Hyprland settings: ${error}`;
-        setup.disabled = true;
-        remove.disabled = true;
       }
     };
-    setup.addEventListener('click', async (event) => {
-      await withDisabledEvent(event, async () => {
-        try {
-          const result = await invoke('setup_hyprland_shortcuts');
-          await refresh(result.backupPath ? `${result.message} Backup: ${result.backupPath}` : result.message);
-          announce(result.message);
-        } catch (error) {
-          status.textContent = String(error);
-          announce(String(error), true);
-        }
-      });
-    });
-    remove.addEventListener('click', async (event) => {
-      await withDisabledEvent(event, async () => {
-        try {
-          const result = await invoke('remove_hyprland_shortcuts');
-          await refresh(result.backupPath ? `${result.message} Backup: ${result.backupPath}` : result.message);
-          announce(result.message);
-        } catch (error) {
-          status.textContent = String(error);
-          announce(String(error), true);
-        }
-      });
-    });
     refresh();
   }
 

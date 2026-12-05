@@ -4,6 +4,7 @@ mod encoder;
 mod feedback;
 #[cfg(target_os = "linux")]
 mod shortcuts;
+pub(crate) mod portal_ids;
 #[cfg(target_os = "linux")]
 pub(crate) mod wayland_shortcuts;
 

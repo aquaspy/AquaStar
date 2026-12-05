@@ -7,6 +7,7 @@ mod cli;
 mod extensions;
 #[cfg(target_os = "linux")]
 mod fonts;
+mod hyprland_ipc;
 mod hyprland_shortcuts;
 mod inventory;
 mod launcher;
@@ -1189,6 +1190,8 @@ fn register_saved_shortcuts_inner(app: &tauri::AppHandle, trace: Option<&mut Hid
     {
         let phase_started = trace.as_ref().map(|_| Instant::now());
         capture::wayland_shortcuts::sync(app);
+        let pids = app.state::<Players>().capture_pids();
+        hyprland_shortcuts::sync_running(!pids.is_empty(), &pids);
         if let (Some(trace), Some(started)) = (trace.as_deref_mut(), phase_started) {
             trace.wayland_shortcut_sync_ms = started.elapsed().as_secs_f64() * 1000.0;
         }
