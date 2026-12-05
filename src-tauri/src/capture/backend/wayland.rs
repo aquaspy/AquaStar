@@ -203,7 +203,8 @@ pub fn start(pid: u32, authorization_path: Option<std::path::PathBuf>) -> Result
                         output_width as u32,
                         output_height as u32,
                         rgba,
-                    );
+                    )
+                    .map(std::sync::Arc::new);
                 })
                 .register()
                 .map_err(|e| e.to_string())?;

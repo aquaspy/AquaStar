@@ -136,7 +136,7 @@ fn main() -> Result<(), String> {
         if index <= due {
             let frame = source.frame()?;
             while index <= due {
-                video.write(&frame)?;
+                video.write(&*frame)?;
                 index += 1;
             }
         } else {

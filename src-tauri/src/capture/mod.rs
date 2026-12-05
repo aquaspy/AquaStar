@@ -421,7 +421,7 @@ pub async fn start(app: tauri::AppHandle, id: Option<String>) -> Result<(), Stri
 }
 struct Prepared {
     target: backend::Target,
-    first: xcap::image::RgbaImage,
+    first: backend::SharedFrame,
     source: backend::Source,
     binary: PathBuf,
     path: PathBuf,
@@ -461,7 +461,7 @@ fn record(app: &tauri::AppHandle, state: &CaptureState, prepared: Prepared) -> R
     let mut encoder =
         encoder::Video::new(&binary, &temporary, (first.width(), first.height()), fps)?;
     let started = Instant::now();
-    encoder.write(&first)?;
+    encoder.write(&*first)?;
     let border = feedback::RecordingBorder::new(&target);
     let mut frames = 1u64;
     let mut seconds = u64::MAX;
@@ -489,7 +489,7 @@ fn record(app: &tauri::AppHandle, state: &CaptureState, prepared: Prepared) -> R
                     Err(error) => return Err(error),
                 };
                 let count = due - frames + 1;
-                encoder.write_repeated(&frame, count)?;
+                encoder.write_repeated(&*frame, count)?;
                 frames += count;
             }
             if seconds != now.as_secs() {

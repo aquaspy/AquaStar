@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+pub type SharedFrame = Arc<xcap::image::RgbaImage>;
 pub fn fps() -> u32 {
     30
 }
@@ -228,15 +229,15 @@ fn mac_windows_inner() -> Vec<ListedWindow> {
                 continue;
             };
             let bounds = CFDictionaryGetValue(dict, bounds_key);
-            let (width, height) = if !bounds.is_null() && CFGetTypeID(bounds) == CFDictionaryGetTypeID()
-            {
-                (
-                    number(CFDictionaryGetValue(bounds, width_key)).unwrap_or(0),
-                    number(CFDictionaryGetValue(bounds, height_key)).unwrap_or(0),
-                )
-            } else {
-                (0, 0)
-            };
+            let (width, height) =
+                if !bounds.is_null() && CFGetTypeID(bounds) == CFDictionaryGetTypeID() {
+                    (
+                        number(CFDictionaryGetValue(bounds, width_key)).unwrap_or(0),
+                        number(CFDictionaryGetValue(bounds, height_key)).unwrap_or(0),
+                    )
+                } else {
+                    (0, 0)
+                };
             let mut title = text(CFDictionaryGetValue(dict, name_key));
             if title.is_empty() {
                 title = text(CFDictionaryGetValue(dict, owner_key));
@@ -343,7 +344,7 @@ impl Source {
             cancel,
         })
     }
-    pub fn frame(&mut self) -> Result<xcap::image::RgbaImage, String> {
+    pub fn frame(&mut self) -> Result<SharedFrame, String> {
         if self
             .cancel
             .as_ref()
@@ -359,10 +360,11 @@ impl Source {
             let owned_window = window(&self.target)?;
             #[cfg(target_os = "linux")]
             if let Ok(frame) = x11::grab(self.target.id) {
-                return Ok(frame);
+                return Ok(SharedFrame::new(frame));
             }
             owned_window
                 .capture_image()
+                .map(SharedFrame::new)
                 .map_err(|e| format!("Cannot capture game window: {e}"))
         }
         #[cfg(target_os = "macos")]
@@ -370,7 +372,7 @@ impl Source {
     }
 }
 pub struct Frames {
-    pub latest: Arc<Mutex<Option<xcap::image::RgbaImage>>>,
+    pub latest: Arc<Mutex<Option<SharedFrame>>>,
     pub error: Arc<Mutex<Option<String>>>,
     pub stop: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -382,10 +384,13 @@ impl Frames {
             stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
+    pub fn publish(&self, image: xcap::image::RgbaImage) {
+        *self.latest.lock().unwrap() = Some(SharedFrame::new(image));
+    }
     fn frame(
         &self,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<xcap::image::RgbaImage, String> {
+    ) -> Result<SharedFrame, String> {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
@@ -394,8 +399,8 @@ impl Frames {
             if let Some(error) = self.error.lock().unwrap().clone() {
                 return Err(error);
             }
-            if let Some(image) = self.latest.lock().unwrap().as_ref() {
-                return Ok(image.clone());
+            if let Some(image) = self.latest.lock().unwrap().clone() {
+                return Ok(image);
             }
             if Instant::now() > deadline {
                 return Err("No game frames arrived. Check screen capture permission.".into());
@@ -485,7 +490,10 @@ fn mac_activate() {
 /// for permission; an authorized capture must leave the game focused.
 #[cfg(target_os = "macos")]
 fn mac_prepare_screen_capture() -> bool {
-    use std::{ffi::c_void, sync::atomic::{AtomicBool, Ordering}};
+    use std::{
+        ffi::c_void,
+        sync::atomic::{AtomicBool, Ordering},
+    };
     static ALLOWED: AtomicBool = AtomicBool::new(false);
     extern "C" {
         // C `dispatch_get_main_queue()` is `&_dispatch_main_q`.
@@ -592,7 +600,8 @@ fn mac_frames(target: &Target) -> Result<Frames, String> {
                 }
                 let mut bytes = vec![0; length as usize];
                 output.read_exact(&mut bytes).map_err(|e| e.to_string())?;
-                *latest.lock().unwrap() = xcap::image::RgbaImage::from_raw(width, height, bytes);
+                *latest.lock().unwrap() =
+                    xcap::image::RgbaImage::from_raw(width, height, bytes).map(SharedFrame::new);
             }
             Ok(())
         })();
@@ -627,6 +636,19 @@ fn native_capture_error(fallback: String, helper_error: &Arc<Mutex<String>>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_held_frame_is_shared_until_the_next_publish() {
+        use xcap::image::{Rgba, RgbaImage};
+        let frames = Frames::new();
+        frames.publish(RgbaImage::from_pixel(2, 2, Rgba([1, 2, 3, 255])));
+        let first = frames.frame(None).unwrap();
+        let second = frames.frame(None).unwrap();
+        assert!(SharedFrame::ptr_eq(&first, &second));
+        frames.publish(RgbaImage::from_pixel(2, 2, Rgba([9, 9, 9, 255])));
+        let third = frames.frame(None).unwrap();
+        assert!(!SharedFrame::ptr_eq(&first, &third));
+        assert_eq!(third.get_pixel(0, 0).0, [9, 9, 9, 255]);
+    }
     fn t(id: u32, focused: bool) -> Target {
         Target {
             id,
