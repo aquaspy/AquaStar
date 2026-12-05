@@ -1812,7 +1812,7 @@ mod locate_tests {
         let expected = format!("{:x}", Sha256::digest(b"player-bytes"));
         binary_ok(&path, Some(&expected)).unwrap();
         binary_ok(&path, Some(&expected)).unwrap();
-        fs::write(&path, b"player-byte!").unwrap();
+        fs::write(&path, b"player-bytes-changed").unwrap();
         assert!(binary_ok(&path, Some(&expected)).is_err());
         assert!(binary_ok(dir.join("missing").as_path(), None).is_ok());
     }
