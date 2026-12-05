@@ -1246,13 +1246,13 @@ unsafe fn open_player_job() -> Result<isize, String> {
             std::io::Error::last_os_error()
         ));
     }
-    let mut info: BasicLimit = std::mem::zeroed();
-    info.limit_flags = 0x2000;
+    let mut info: ExtendedLimit = std::mem::zeroed();
+    info.basic.limit_flags = 0x2000;
     let ok = SetInformationJobObject(
         job,
-        2,
-        &info as *const BasicLimit as *const u8,
-        std::mem::size_of::<BasicLimit>() as u32,
+        9,
+        &info as *const ExtendedLimit as *const u8,
+        std::mem::size_of::<ExtendedLimit>() as u32,
     );
     if ok == 0 {
         CloseHandle(job);
@@ -1262,6 +1262,22 @@ unsafe fn open_player_job() -> Result<isize, String> {
         ));
     }
     Ok(job)
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ExtendedLimit {
+    basic: BasicLimit,
+    read_ops: u64,
+    write_ops: u64,
+    other_ops: u64,
+    read_bytes: u64,
+    write_bytes: u64,
+    other_bytes: u64,
+    process_memory: usize,
+    job_memory: usize,
+    peak_process: usize,
+    peak_job: usize,
 }
 
 #[cfg(all(windows, target_pointer_width = "64"))]
