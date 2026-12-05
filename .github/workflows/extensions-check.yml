@@ -11,7 +11,7 @@ on:
       - 'vendor/**'
       - '.github/workflows/extensions-check.yml'
   push:
-    branches: [neo-dev, chore/neo-review-fixes]
+    branches: [neo-dev]
     paths:
       - 'src-tauri/**'
       - 'ui/**'

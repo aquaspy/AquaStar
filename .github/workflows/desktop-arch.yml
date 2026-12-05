@@ -21,7 +21,7 @@ on:
       - 'players.json'
       - '.github/workflows/desktop-arch.yml'
   push:
-    branches: [neo-dev, chore/neo-review-fixes]
+    branches: [neo-dev]
     paths:
       - 'src-tauri/**'
       - 'ui/**'
