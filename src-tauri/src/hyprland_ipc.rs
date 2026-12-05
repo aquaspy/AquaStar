@@ -304,6 +304,11 @@ pub(crate) fn lua_pids_script(pids: &[u32]) -> String {
     format!("_G.aquastar_neo_pids = {{{}}}", entries.join(","))
 }
 
+pub(crate) fn keyword_accepted(body: &str) -> bool {
+    let body = body.trim();
+    body.is_empty() || body.eq_ignore_ascii_case("ok")
+}
+
 pub(crate) fn keyword_lines(trigger: &str, portal_id: &str) -> Option<(String, String)> {
     let (_, key) = trigger_parts(trigger)?;
     let modifiers: Vec<&str> = trigger
@@ -601,11 +606,19 @@ fn install_binds(socket: &std::path::Path, pids: &[u32], extras: &[(String, Stri
                 let Some((bind, unbind)) = keyword_lines(&chord.trigger, &chord.portal_id) else {
                     continue;
                 };
-                if exchange(socket, &framed_request(&bind, false)).is_err() {
-                    ok = false;
-                    break;
+                match exchange(socket, &framed_request(&bind, false)) {
+                    Ok(body) if keyword_accepted(&body) => unbinds.push(unbind),
+                    _ => {
+                        ok = false;
+                        break;
+                    }
                 }
-                unbinds.push(unbind);
+            }
+            if !ok {
+                for unbind in &unbinds {
+                    let _ = exchange(socket, &framed_request(unbind, false));
+                }
+                unbinds.clear();
             }
             {
                 let mut state = runtime().lock().unwrap_or_else(|error| error.into_inner());
@@ -788,6 +801,16 @@ mod tests {
         let skipped = occupied_triggers(binds, &["ALT + W".into(), "ALT + N".into()]).unwrap();
         assert_eq!(skipped, vec!["ALT + W".to_string()]);
         assert!(occupied_triggers("not-json", &["ALT + W".into()]).is_none());
+    }
+
+    #[test]
+    fn a_keyword_reply_is_accepted_only_when_hyprland_says_ok() {
+        assert!(keyword_accepted("ok"));
+        assert!(keyword_accepted("ok\n"));
+        assert!(keyword_accepted(""));
+        assert!(!keyword_accepted(
+            "Invalid input: command and value not properly formatted"
+        ));
     }
 
     #[test]
