@@ -13,6 +13,22 @@ use std::{
     time::{Duration, Instant},
 };
 pub type SharedFrame = Arc<xcap::image::RgbaImage>;
+#[derive(Clone, Copy)]
+pub(super) enum RawPixel {
+    Rgba,
+    Rgbx,
+    Bgra,
+    Bgrx,
+    Rgb,
+}
+pub(super) struct RawCapture {
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    pub pixel: RawPixel,
+    pub bytes: Vec<u8>,
+    pub generation: u64,
+}
 pub fn fps() -> u32 {
     30
 }
@@ -373,6 +389,8 @@ impl Source {
 }
 pub struct Frames {
     pub latest: Arc<Mutex<Option<SharedFrame>>>,
+    pub raw: Arc<Mutex<Option<RawCapture>>>,
+    converted: Arc<std::sync::atomic::AtomicU64>,
     pub error: Arc<Mutex<Option<String>>>,
     pub stop: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -380,6 +398,8 @@ impl Frames {
     pub fn new() -> Self {
         Self {
             latest: Arc::new(Mutex::new(None)),
+            raw: Arc::new(Mutex::new(None)),
+            converted: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             error: Arc::new(Mutex::new(None)),
             stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -387,12 +407,30 @@ impl Frames {
     pub fn publish(&self, image: xcap::image::RgbaImage) {
         *self.latest.lock().unwrap() = Some(SharedFrame::new(image));
     }
+    fn materialize(&self) {
+        use std::sync::atomic::Ordering;
+        let guard = self.raw.lock().unwrap();
+        let Some(raw) = guard.as_ref() else {
+            return;
+        };
+        if raw.generation == self.converted.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(image) = rgba_from_raw(raw) else {
+            return;
+        };
+        let generation = raw.generation;
+        drop(guard);
+        *self.latest.lock().unwrap() = Some(SharedFrame::new(image));
+        self.converted.store(generation, Ordering::SeqCst);
+    }
     fn frame(
         &self,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<SharedFrame, String> {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
+            self.materialize();
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
                 return Err("Capture canceled.".into());
             }
@@ -408,6 +446,37 @@ impl Frames {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+}
+fn rgba_from_raw(raw: &RawCapture) -> Option<xcap::image::RgbaImage> {
+    let width = raw.width as usize;
+    let height = raw.height as usize;
+    let components = match raw.pixel {
+        RawPixel::Rgb => 3,
+        _ => 4,
+    };
+    if width == 0 || height == 0 || raw.stride < width * components {
+        return None;
+    }
+    let mut out = vec![0u8; width * height * 4];
+    for y in 0..height {
+        let from = y * raw.stride;
+        let row = raw.bytes.get(from..from + width * components)?;
+        let dest = &mut out[y * width * 4..(y + 1) * width * 4];
+        for (source, pixel) in row.chunks_exact(components).zip(dest.chunks_exact_mut(4)) {
+            match raw.pixel {
+                RawPixel::Rgba | RawPixel::Rgbx | RawPixel::Rgb => {
+                    pixel[..3].copy_from_slice(&source[..3]);
+                }
+                RawPixel::Bgra | RawPixel::Bgrx => {
+                    pixel[0] = source[2];
+                    pixel[1] = source[1];
+                    pixel[2] = source[0];
+                }
+            }
+            pixel[3] = 255;
+        }
+    }
+    xcap::image::RgbaImage::from_raw(raw.width, raw.height, out)
 }
 impl Drop for Frames {
     fn drop(&mut self) {
@@ -648,6 +717,23 @@ mod tests {
         let third = frames.frame(None).unwrap();
         assert!(!SharedFrame::ptr_eq(&first, &third));
         assert_eq!(third.get_pixel(0, 0).0, [9, 9, 9, 255]);
+    }
+    #[test]
+    fn a_raw_frame_is_converted_when_it_is_read() {
+        let frames = Frames::new();
+        *frames.raw.lock().unwrap() = Some(RawCapture {
+            width: 1,
+            height: 1,
+            stride: 4,
+            pixel: RawPixel::Bgra,
+            bytes: vec![1, 2, 3, 4],
+            generation: 1,
+        });
+        assert!(frames.latest.lock().unwrap().is_none());
+        let image = frames.frame(None).unwrap();
+        assert_eq!(image.get_pixel(0, 0).0, [3, 2, 1, 255]);
+        let again = frames.frame(None).unwrap();
+        assert!(SharedFrame::ptr_eq(&image, &again));
     }
     fn t(id: u32, focused: bool) -> Target {
         Target {
