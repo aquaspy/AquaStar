@@ -73,6 +73,9 @@ impl CaptureState {
     pub fn active(&self) -> bool {
         self.0.busy.load(Ordering::SeqCst)
     }
+    pub fn recording(&self) -> bool {
+        self.status().phase == "recording"
+    }
     pub fn shutdown(&self) {
         self.0.stop.store(true, Ordering::SeqCst);
         let start = Instant::now();
@@ -128,6 +131,9 @@ impl CaptureState {
                 "AquaStar NEO capture failed: {}",
                 status.error.as_deref().unwrap_or("Unknown capture error")
             );
+        }
+        if phase != previous {
+            crate::refresh_tray(app);
         }
         if phase != previous || phase == "failed" {
             match phase {

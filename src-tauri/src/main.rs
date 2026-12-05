@@ -1195,6 +1195,43 @@ fn extension_bindings(
     kept
 }
 
+static TRAY: std::sync::OnceLock<tauri::tray::TrayIcon<tauri::Wry>> = std::sync::OnceLock::new();
+
+fn install_tray(app: &tauri::AppHandle) {
+    let Ok(menu) = manifest::tray_menu(app, current_language().as_str(), false) else {
+        return;
+    };
+    let Some(icon) = app.default_window_icon().cloned() else {
+        eprintln!("aquastar-neo: tray icon was not loaded");
+        return;
+    };
+    match tauri::tray::TrayIconBuilder::with_id("aquastar")
+        .icon(icon)
+        .menu(&menu)
+        .show_menu_on_left_click(true)
+        .on_menu_event(|app, event| {
+            dispatch(app, event.id().0.as_str(), true);
+        })
+        .build(app)
+    {
+        Ok(tray) => {
+            let _ = TRAY.set(tray);
+        }
+        Err(error) => eprintln!("aquastar-neo: tray was not created ({error})"),
+    }
+}
+
+pub(crate) fn refresh_tray(app: &tauri::AppHandle) {
+    let Some(tray) = TRAY.get() else {
+        return;
+    };
+    let recording = app.state::<capture::CaptureState>().recording();
+    let Ok(menu) = manifest::tray_menu(app, current_language().as_str(), recording) else {
+        return;
+    };
+    let _ = tray.set_menu(Some(menu));
+}
+
 fn toggle_strategy_timer(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("strategy") {
         let _ = window.eval("window.__aquastarTimerToggle&&window.__aquastarTimerToggle()");
@@ -1721,6 +1758,7 @@ fn main() {
             if let Err(err) = manifest::install_menu(app.handle(), lang.as_str()) {
                 eprintln!("aquastar-neo: menu was not installed ({err})");
             }
+            install_tray(app.handle());
             app.handle().on_menu_event(|app, event| {
                 dispatch(app, event.id().0.as_str(), true);
             });
