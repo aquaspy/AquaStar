@@ -1,7 +1,7 @@
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -465,9 +465,9 @@ fn publish_downloaded(
     live: &Path,
     trash: &Path,
 ) -> Result<PathBuf, String> {
-    let bytes = download(pin, temp)?;
+    download(pin, temp)?;
     fs::create_dir_all(incoming).map_err(|e| e.to_string())?;
-    unpack(pin, &bytes, incoming)?;
+    unpack(pin, temp, incoming)?;
     fs::write(incoming.join(STAMP_NAME), format!("{}\n", pin.sha256)).map_err(|e| e.to_string())?;
     if judge(incoming, pin) != TreeJudge::Match {
         return Err(format!("unpacked {} is missing {}", pin.url, pin.exe));
@@ -477,21 +477,53 @@ fn publish_downloaded(
     Ok(live.join(&pin.exe))
 }
 
-fn download(pin: &Pin, temp: &Path) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    ureq::get(&pin.url)
+fn download(pin: &Pin, temp: &Path) -> Result<(), String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(15))
+        .timeout_read(std::time::Duration::from_secs(60))
+        .build();
+    let mut reader = agent
+        .get(&pin.url)
         .call()
         .map_err(|e| format!("download failed: {e}"))?
-        .into_reader()
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    fs::write(temp, &bytes).map_err(|e| e.to_string())?;
-    let got = format!("{:x}", Sha256::digest(&bytes));
-    if got != pin.sha256 {
-        remove_path(temp)?;
-        return Err(format!("checksum mismatch for {}: {got}", pin.url));
+        .into_reader();
+    copy_hashed(&mut reader, temp, &pin.sha256).map_err(|err| match err.strip_prefix("checksum mismatch: ") {
+        Some(got) => format!("checksum mismatch for {}: {got}", pin.url),
+        None => err,
+    })
+}
+
+fn copy_hashed(reader: &mut impl Read, path: &Path, expected: &str) -> Result<(), String> {
+    let mut file = fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut writer = Hashing {
+        inner: &mut file,
+        hasher: &mut hasher,
+    };
+    std::io::copy(reader, &mut writer).map_err(|e| e.to_string())?;
+    file.flush().map_err(|e| e.to_string())?;
+    let got = format!("{:x}", hasher.finalize());
+    if got != expected {
+        let _ = remove_path(path);
+        return Err(format!("checksum mismatch: {got}"));
     }
-    Ok(bytes)
+    Ok(())
+}
+
+struct Hashing<'a, W> {
+    inner: &'a mut W,
+    hasher: &'a mut Sha256,
+}
+
+impl<W: Write> Write for Hashing<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        Ok(written)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 fn swap_in(incoming: &Path, live: &Path, trash: &Path) -> Result<(), String> {
@@ -515,7 +547,7 @@ fn remove_path(path: &Path) -> Result<(), String> {
     }
 }
 
-fn unpack(pin: &Pin, bytes: &[u8], dest: &Path) -> Result<(), String> {
+fn unpack(pin: &Pin, archive: &Path, dest: &Path) -> Result<(), String> {
     match pin.kind {
         ArchiveKind::Exe => {
             let name = pin
@@ -525,20 +557,25 @@ fn unpack(pin: &Pin, bytes: &[u8], dest: &Path) -> Result<(), String> {
                 .and_then(|part| part.split('?').next())
                 .filter(|part| !part.is_empty())
                 .unwrap_or("player.exe");
-            fs::write(dest.join(name), bytes).map_err(|e| e.to_string())
+            fs::copy(archive, dest.join(name)).map_err(|e| e.to_string())?;
         }
-        ArchiveKind::Dmg => unpack_dmg(bytes, dest),
-        ArchiveKind::Zip => unpack_zip(bytes, dest),
-        ArchiveKind::TarGz => tar::Archive::new(flate2::read::GzDecoder::new(bytes))
-            .unpack(dest)
-            .map_err(|e| e.to_string()),
-    }?;
+        ArchiveKind::Dmg => unpack_dmg(archive, dest)?,
+        ArchiveKind::Zip => {
+            let file = fs::File::open(archive).map_err(|e| e.to_string())?;
+            unpack_zip(file, dest)?;
+        }
+        ArchiveKind::TarGz => {
+            let file = fs::File::open(archive).map_err(|e| e.to_string())?;
+            tar::Archive::new(flate2::read::GzDecoder::new(file))
+                .unpack(dest)
+                .map_err(|e| e.to_string())?;
+        }
+    }
     arrange(pin, dest)
 }
 
-fn unpack_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
-    let mut archive =
-        zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec())).map_err(|e| e.to_string())?;
+fn unpack_zip(reader: impl Read + std::io::Seek, dest: &Path) -> Result<(), String> {
+    let mut archive = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
     for index in 0..archive.len() {
         let mut file = archive.by_index(index).map_err(|e| e.to_string())?;
         let name = recovered_zip_name(file.name());
@@ -719,11 +756,11 @@ fn lift_nested_windows_zip(arch: Arch, dest: &Path, expected: &str) -> Result<()
     }
     let archive = &matched[0];
     require_sha(archive, expected)?;
-    let bytes = fs::read(archive).map_err(|e| e.to_string())?;
     let nested = dest.join(".nested");
     let _ = remove_path(&nested);
     fs::create_dir_all(&nested).map_err(|e| e.to_string())?;
-    unpack_zip(&bytes, &nested)?;
+    let file = fs::File::open(archive).map_err(|e| e.to_string())?;
+    unpack_zip(file, &nested)?;
     for entry in fs::read_dir(dest).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         if entry.file_name() == ".nested" {
@@ -996,9 +1033,9 @@ fn detach_dmg(mount: &Path) {
 }
 
 #[cfg(target_os = "macos")]
-fn unpack_dmg(bytes: &[u8], dest: &Path) -> Result<(), String> {
+fn unpack_dmg(archive: &Path, dest: &Path) -> Result<(), String> {
     let dmg = dest.join("projector.dmg");
-    fs::write(&dmg, bytes).map_err(|e| e.to_string())?;
+    fs::copy(archive, &dmg).map_err(|e| e.to_string())?;
     let mount = dest.join("mnt");
     detach_dmg(&mount);
     fs::create_dir_all(&mount).map_err(|e| e.to_string())?;
@@ -1026,7 +1063,7 @@ fn unpack_dmg(bytes: &[u8], dest: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn unpack_dmg(_bytes: &[u8], _dest: &Path) -> Result<(), String> {
+fn unpack_dmg(_archive: &Path, _dest: &Path) -> Result<(), String> {
     Err("the macOS projector is a disk image and is unpacked on macOS".into())
 }
 
@@ -1043,6 +1080,35 @@ fn suffix_ok(kind: &ArchiveKind, url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_streamed_body_is_hashed_as_it_is_written() {
+        let dir = std::env::temp_dir().join(format!(
+            "aquastar-hash-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("body");
+        let bytes = b"flash-archive-bytes";
+        let expected = format!("{:x}", Sha256::digest(bytes));
+        copy_hashed(&mut std::io::Cursor::new(&bytes[..]), &path, &expected).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let wrong = dir.join("bad");
+        let err = copy_hashed(
+            &mut std::io::Cursor::new(&bytes[..]),
+            &wrong,
+            &"ab".repeat(32),
+        )
+        .unwrap_err();
+        assert!(err.contains("checksum mismatch"));
+        assert!(!wrong.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 
     fn sha(byte: u8) -> String {
         format!("{byte:02x}").repeat(32)
@@ -1655,7 +1721,7 @@ mod tests {
         let name = "App.app/Contents/MacOS/Artix Games Launcher · Ruffle";
         let bytes = stored_zip(name, b"player");
         let dir = scratch("zip-dot");
-        unpack_zip(&bytes, &dir).unwrap();
+        unpack_zip(std::io::Cursor::new(bytes), &dir).unwrap();
         let published = dir.join(name);
         assert!(published.is_file(), "{}", published.display());
         assert_eq!(fs::read(&published).unwrap(), b"player");

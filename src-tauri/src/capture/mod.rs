@@ -414,15 +414,7 @@ pub async fn start(app: tauri::AppHandle, id: Option<String>) -> Result<(), Stri
         }
     };
     std::thread::spawn(move || {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            record(&app, &state, prepared)
-        }))
-        .unwrap_or_else(|_| {
-            Err(
-                "The native capture service stopped unexpectedly. Temporary files were kept."
-                    .into(),
-            )
-        });
+        let result = record(&app, &state, prepared);
         if let Err(error) = result {
             state.update(&app, "failed", 0, None, Some(error));
         }
