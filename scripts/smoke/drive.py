@@ -19,7 +19,7 @@ PLAYER_NAMES = {
     ("Windows", "ruffle"): ["Artix Games Launcher.exe"],
     ("Darwin", "flash"): ["Flash Player"],
     # Smoke launches the published app, which may still be named "· Ruffle".
-    # The 5.6.1 pin keeps "· The BattleOn Engine".
+    # The 8.1.0 pin keeps "· The BattleOn Engine".
     ("Darwin", "ruffle"): [
         "Artix Games Launcher · The BattleOn Engine",
         "Artix Games Launcher · Ruffle",

@@ -2,43 +2,43 @@
   "players": [
     {
       "engine": "ruffle",
-      "version": "5.6.1",
+      "version": "8.1.0",
       "artifacts": [
         {
           "os": "linux",
           "arch": "x86_64",
-          "dir": "ruffle-artix-5.6.1",
+          "dir": "ruffle-artix-8.1.0",
           "cli": "artix",
           "kind": "zip",
           "extract": "appimage",
-          "url": "https://chaoslabs.artix.com/Ruffle/5.6.1/ArtixGamesLauncher-BattleOnEngine-5.6.1-linux-x64.zip",
-          "sha256": "6ae66495283c9a5dbb997c8a134ad914aeee93f3bb988da302028c905a8fa32e",
-          "binarySha256": "0ec9535af305d4b8ed66e4eb8ec0192b5fe385c16bd503a7793dd34f215e9962",
+          "url": "https://chaoslabs.artix.com/ruffle/8.1.0/ArtixGamesLauncher-BattleOnEngine-8.1.0-linux-x64.zip",
+          "sha256": "7547ba2787e15c581c3bb9f72a50fa9416ee2a00648c6f7d279fd3600573b9df",
+          "binarySha256": "97a7dcba91c04f8e65744690037d3e3f07ef42bcd1013564344c753a9d0c5e33",
           "exe": "ruffle_desktop"
         },
         {
           "os": "windows",
           "arch": "x86_64",
-          "dir": "ruffle-artix-5.6.1-x64",
+          "dir": "ruffle-artix-8.1.0-x64",
           "cli": "artix",
           "kind": "zip",
           "extract": "single-exe",
-          "url": "https://chaoslabs.artix.com/Ruffle/5.6.1/ArtixGamesLauncher-BattleOnEngine-5.6.1-windows-x64.zip",
-          "sha256": "a5734cb6dc111ac353888b21933dd3e836dfa5ee7a867fe0595a41443d175991",
-          "binarySha256": "98582acb4a99fc558afc5c4c170437ceaf02eac13a83f357cc9a40eaa6b85500",
+          "url": "https://chaoslabs.artix.com/ruffle/8.1.0/ArtixGamesLauncher-BattleOnEngine-8.1.0-windows-x64.zip",
+          "sha256": "4378e51d2bd937c20c382e77d0c0125d9e1ef36f79ab06c11574a5e96584b7d8",
+          "binarySha256": "a0f71d15d106a3cb04aec342b919140d5c093589627958f7d2ef5a54e23a961f",
           "exe": "Artix Games Launcher.exe"
         },
         {
           "os": "macos",
           "arch": "aarch64",
           "also": ["x86_64"],
-          "dir": "ruffle-artix-5.6.1",
+          "dir": "ruffle-artix-8.1.0",
           "cli": "artix",
           "kind": "zip",
           "extract": "macos-cli",
-          "url": "https://chaoslabs.artix.com/Ruffle/5.6.1/ArtixGamesLauncher-BattleOnEngine-5.6.1-macOS-universal.zip",
-          "sha256": "ff9717015b4bb631fee213b2c8858489dedd42dcaed6bc0c3cb6ea61778abea4",
-          "binarySha256": "8072ea2ed0da85dbeb0bf453ef8a9bd1c1539a7b95ee8f3db1a45571f1b41541",
+          "url": "https://chaoslabs.artix.com/ruffle/8.1.0/ArtixGamesLauncher-BattleOnEngine-8.1.0-macOS-universal.zip",
+          "sha256": "b01436e6706277365443b0d64fbd1c79dc4e0d23962eea30dc82fd2e89f4822e",
+          "binarySha256": "f600440bc1fc7bec64d14224c2f674917603fa47bbf499786e96564b05239451",
           "exe": "Artix Games Launcher · The BattleOn Engine"
         }
       ]
