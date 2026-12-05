@@ -28,16 +28,25 @@ esac
 
 rows=$(python3 - "$json" "$host_os" "$host_arch" <<'PY'
 import json
+import os
 import sys
 
 path, host, host_arch = sys.argv[1:]
+fetch_flash = os.environ.get("AQUASTAR_FETCH_FLASH") == "1"
 with open(path, encoding="utf-8") as handle:
     data = json.load(handle)
+kept = 0
+skipped_flash = 0
 for player in data["players"]:
+    engine = player.get("engine") or ""
     for art in player["artifacts"]:
         also = art.get("also") or []
         if art["os"] != host or (art["arch"] != host_arch and host_arch not in also):
             continue
+        if engine == "flash" and not fetch_flash:
+            skipped_flash += 1
+            continue
+        kept += 1
         print(
             "\t".join(
                 [
@@ -51,6 +60,8 @@ for player in data["players"]:
                 ]
             )
         )
+if kept == 0 and skipped_flash:
+    print("@flash-only")
 PY
 )
 
@@ -331,13 +342,18 @@ publish_one() {
 }
 
 dirs=()
+flash_only=0
 while IFS=$'\t' read -r dir sha url kind exe extract binary_sha; do
   [[ -n "$dir" ]] || continue
+  if [[ "$dir" == "@flash-only" ]]; then
+    flash_only=1
+    continue
+  fi
   dirs+=("$dir")
   publish_one "$dir" "$sha" "$url" "$kind" "$exe" "$extract" "$binary_sha"
 done <<< "$rows"
 
-if [[ ${#dirs[@]} -eq 0 ]]; then
+if [[ ${#dirs[@]} -eq 0 && "$flash_only" -eq 0 ]]; then
   echo "players.json has no $host_os artifacts" >&2
   exit 1
 fi
@@ -359,3 +375,8 @@ for path in "$dest"/*; do
   fi
   rm -rf "$path"
 done
+
+if [[ ${#dirs[@]} -eq 0 ]]; then
+  echo "Flash is downloaded on first use."
+  exit 0
+fi

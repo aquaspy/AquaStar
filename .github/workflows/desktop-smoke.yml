@@ -171,6 +171,8 @@ jobs:
           python-version: '3.12'
       - name: Fetch the pinned players
         shell: bash
+        env:
+          AQUASTAR_FETCH_FLASH: "1"
         run: |
           if [[ "${RUNNER_OS}" == "Windows" ]]; then
             pwsh -File scripts/fetch-players.ps1
