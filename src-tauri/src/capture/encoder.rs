@@ -218,8 +218,11 @@ impl Process {
     }
 
     fn finish(&mut self) -> Result<(), String> {
+        self.finish_within(Duration::from_secs(10))
+    }
+    fn finish_within(&mut self, limit: Duration) -> Result<(), String> {
         self.input.take();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + limit;
         loop {
             let status = self
                 .child
@@ -437,10 +440,108 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn seal_produces_a_playable_mp4_and_recompresses_when_x264_exists() {
+        use std::process::Command;
+        use xcap::image::{Rgba, RgbaImage};
+        let binary = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "media/ffmpeg-{}-{}{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            std::env::consts::EXE_SUFFIX
+        ));
+        if !binary.is_file() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("aquastar-seal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let temporary = dir.join("clip.recording.mp4");
+        let dest = dir.join("clip.mp4");
+        let mut video = Video::new(&binary, &temporary, (320, 240), 30).unwrap();
+        for index in 0..60u32 {
+            let frame = RgbaImage::from_fn(320, 240, |x, y| {
+                // Detailed, shifting content: the realtime OpenH264 capture
+                // spends close to its bitrate ceiling on this, while x264 at
+                // CRF 30 still codes it far smaller. Flat synthetic frames
+                // made the size comparison below depend on rate-control noise.
+                let checker = ((x / 3) + (y / 3) + index as u32) % 2 == 0;
+                let band = ((y + index as u32 * 2) / 24) % 3;
+                if checker {
+                    Rgba([200, 90 + band as u8 * 50, 40, 255])
+                } else {
+                    Rgba([20, 40, 90 + band as u8 * 40, 255])
+                }
+            });
+            video.write(&frame).unwrap();
+        }
+        video.finish().unwrap();
+        let captured_size = std::fs::metadata(&temporary).unwrap().len();
+        super::seal(&binary, &temporary, &dest).unwrap();
+        let probe = Command::new(&binary)
+            .args(["-hide_banner", "-i"])
+            .arg(&dest)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&probe.stderr);
+        assert!(text.contains("h264"), "{text}");
+        if super::encoder_available(&binary, "libx264") {
+            let sealed_size = std::fs::metadata(&dest).unwrap().len();
+            assert!(
+                sealed_size < captured_size,
+                "recompressed {sealed_size} bytes is not smaller than captured {captured_size} bytes"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
+fn encoder_available(binary: &Path, name: &str) -> bool {
+    command(binary)
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .map(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .split_whitespace()
+                    .any(|token| token == name)
+        })
+        .unwrap_or(false)
+}
+fn recompress(binary: &Path, video: &Path, output: &Path) -> Result<(), String> {
+    let bytes = std::fs::metadata(video).map(|meta| meta.len()).unwrap_or(0);
+    let seconds = (bytes / 1_000_000 + 60).clamp(60, 1800);
+    let mut cmd = command(binary);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-n", "-i"])
+        .arg(video)
+        .args([
+            "-map",
+            "0:v:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "medium",
+            "-crf",
+            "30",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(output);
+    Process::spawn(cmd)?.finish_within(Duration::from_secs(seconds))
+}
 pub fn seal(binary: &Path, video: &Path, dest: &Path) -> Result<(), String> {
     let staging = dest.with_extension("finalizing.mp4");
+    if encoder_available(binary, "libx264") {
+        match recompress(binary, video, &staging) {
+            Ok(()) => return std::fs::rename(&staging, dest).map_err(|e| e.to_string()),
+            Err(_) => {
+                let _ = std::fs::remove_file(&staging);
+            }
+        }
+    }
     let mut cmd = command(binary);
     cmd.args(["-hide_banner", "-loglevel", "error", "-n", "-i"])
         .arg(video)

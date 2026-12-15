@@ -7,7 +7,7 @@ Shortcuts act directly: neither F2 nor Ctrl+J opens a control window or an AquaS
 ## Files and defaults
 
 - Screenshots retain the captured window's pixel resolution.
-- Video uses H.264 in MP4, up to 1920×1080 at 30 FPS, without enlarging smaller windows. Its dimensions stay fixed if the game is resized.
+- Video uses H.264 in MP4, up to 1920×1080 at 30 FPS, without enlarging smaller windows. Its dimensions stay fixed if the game is resized. Capture encodes in realtime with OpenH264 at a fixed bitrate, then finalization recompresses the recording with libx264 (preset medium, CRF 30) when the bundled FFmpeg provides it; if recompression is unavailable or fails, the captured file is kept as-is. The recompressed files are typically around half the captured size.
 - Recordings contain video only. Game, microphone and system audio are not captured. There is no audio option.
 - Default folders are the system Pictures directory's `AquaStar Screenshots` and Videos directory's `AquaStar Recordings`. Change them through the native folder picker.
 
@@ -37,7 +37,7 @@ On macOS 27 with Apple Silicon and the bundled Ruffle player, the tester confirm
 
 ## Encoder and packaging
 
-The installer includes a minimal standalone FFmpeg 8.1.3/OpenH264 2.6.0 build. No download or separately installed FFmpeg is needed at runtime. Only file/pipe protocols and the required codecs, filters and containers are enabled. The Linux x64 component measured approximately 4.4 MiB before installer compression.
+The installer includes a minimal standalone FFmpeg 8.1.3 build with OpenH264 2.6.0 for realtime capture and libx264 for recompressing recordings at finalization. No download or separately installed FFmpeg is needed at runtime. Only file/pipe protocols and the required codecs, filters and containers are enabled. The Linux x64 binary measured approximately 4.8 MiB before installer compression.
 
 Build it with `python3 scripts/build-media.py`. Sources, checksums and configure flags are pinned in the build script. Source downloads and compiler output live outside the checkout in the sibling workspace. Generated binaries and license manifests are placed in the ignored `src-tauri/media/` directory. macOS universal packages include both native architectures; Windows portable ZIPs include the media directory beside the executable. See [media notices](../licenses/media.md).
 
