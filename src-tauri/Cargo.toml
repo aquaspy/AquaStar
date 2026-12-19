@@ -1,6 +1,6 @@
 [package]
 name = "aquastar-neo"
-version = "1.0.7"
+version = "1.0.8"
 edition = "2021"
 description = "AquaStar NEO launcher"
 license = "MIT"

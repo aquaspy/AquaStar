@@ -1147,36 +1147,36 @@ mod tests {
                 Os::Linux,
                 Arch::X86_64,
                 Cli::Artix,
-                "ruffle-artix-8.1.0",
+                "ruffle-artix-9.3.0",
                 "ruffle_desktop",
-                "https://chaoslabs.artix.com/ruffle/8.1.0/ArtixGamesLauncher-BattleOnEngine-8.1.0-linux-x64.zip",
+                "https://launch.artix.com/TheBattleonEngine/9.3.0/ArtixGamesLauncher-BattleOnEngine-9.3.0-linux-x64.zip",
             ),
             (
                 Engine::Ruffle,
                 Os::Windows,
                 Arch::X86_64,
                 Cli::Artix,
-                "ruffle-artix-8.1.0-x64",
+                "ruffle-artix-9.3.0-x64",
                 "Artix Games Launcher.exe",
-                "https://chaoslabs.artix.com/ruffle/8.1.0/ArtixGamesLauncher-BattleOnEngine-8.1.0-windows-x64.zip",
+                "https://launch.artix.com/TheBattleonEngine/9.3.0/ArtixGamesLauncher-BattleOnEngine-9.3.0-windows-x64.zip",
             ),
             (
                 Engine::Ruffle,
                 Os::Macos,
                 Arch::Aarch64,
                 Cli::Artix,
-                "ruffle-artix-8.1.0",
+                "ruffle-artix-9.3.0",
                 "Artix Games Launcher · The BattleOn Engine",
-                "https://chaoslabs.artix.com/ruffle/8.1.0/ArtixGamesLauncher-BattleOnEngine-8.1.0-macOS-universal.zip",
+                "https://launch.artix.com/TheBattleonEngine/9.3.0/ArtixGamesLauncher-BattleOnEngine-9.3.0-macOS-universal.zip",
             ),
             (
                 Engine::Ruffle,
                 Os::Macos,
                 Arch::X86_64,
                 Cli::Artix,
-                "ruffle-artix-8.1.0",
+                "ruffle-artix-9.3.0",
                 "Artix Games Launcher · The BattleOn Engine",
-                "https://chaoslabs.artix.com/ruffle/8.1.0/ArtixGamesLauncher-BattleOnEngine-8.1.0-macOS-universal.zip",
+                "https://launch.artix.com/TheBattleonEngine/9.3.0/ArtixGamesLauncher-BattleOnEngine-9.3.0-macOS-universal.zip",
             ),
             (
                 Engine::Flash,
@@ -1255,7 +1255,7 @@ mod tests {
         assert_eq!(artix.extract, Extract::AppImage);
         assert_eq!(
             artix.binary_sha256.as_deref(),
-            Some("97a7dcba91c04f8e65744690037d3e3f07ef42bcd1013564344c753a9d0c5e33")
+            Some("67473cd4df4de9ab6846f95751f0c402fb6f0198d0a796a297129a79314723d5")
         );
         let windows = catalog
             .select(Engine::Ruffle, Os::Windows, Arch::X86_64)
@@ -1264,7 +1264,7 @@ mod tests {
         assert!(windows.inner_sha256.is_none());
         assert_eq!(
             windows.binary_sha256.as_deref(),
-            Some("a0f71d15d106a3cb04aec342b919140d5c093589627958f7d2ef5a54e23a961f")
+            Some("59ada56d3bf6c08f666d19cce8232d9cec0cdedb0134e2560b6abb5dff29de7c")
         );
         assert!(catalog
             .select(Engine::Ruffle, Os::Linux, Arch::X86)
